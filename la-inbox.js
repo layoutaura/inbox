@@ -38,7 +38,7 @@
   class LayoutAuraInbox extends HTMLElement {
     static get observedAttributes() {
       return [
-        'mode', 'client-id', 'user-id', 'platform', 'feed-url', 'mark-read-url', 'inbox-url',
+        'mode', 'client-id', 'user-id', 'platform', 'feed-url', 'mark-read-url', 'inbox-url', 'see-more-label',
         'theme', 'accent', 'bg-color', 'text-color', 'muted-color', 'radius',
         'show-branding', 'allow-html', 'title', 'api-base',
       ];
@@ -89,6 +89,7 @@
     get _feedUrl() { return this.getAttribute('feed-url') || ''; }
     get _markReadUrl() { return this.getAttribute('mark-read-url') || ''; }
     get _inboxUrl() { return this.getAttribute('inbox-url') || ''; }
+    get _seeMoreLabel() { return this.getAttribute('see-more-label') || 'See more →'; }
     get _theme() { return (this.getAttribute('theme') || 'light').toLowerCase(); }
     get _accent() { return this.getAttribute('accent') || '#09090b'; }
     get _bgColor() { return this.getAttribute('bg-color') || ''; }
@@ -288,7 +289,7 @@
       const accentVal = this._accent;
 
       const viewAllHtml = !isPage && this._inboxUrl
-        ? `<a class="la-view-all" href="${esc(this._inboxUrl)}" target="_blank" rel="noopener noreferrer">View all notifications →</a>`
+        ? `<a class="la-view-all" href="${esc(this._inboxUrl)}">${esc(this._seeMoreLabel)}</a>`
         : '';
 
       const footerHtml = this._showBranding
