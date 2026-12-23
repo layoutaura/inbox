@@ -38,7 +38,7 @@
   class LayoutAuraInbox extends HTMLElement {
     static get observedAttributes() {
       return [
-        'mode', 'client-id', 'user-id', 'platform', 'feed-url', 'mark-read-url',
+        'mode', 'client-id', 'user-id', 'platform', 'feed-url', 'mark-read-url', 'inbox-url',
         'theme', 'accent', 'bg-color', 'text-color', 'muted-color', 'radius',
         'show-branding', 'allow-html', 'title', 'api-base',
       ];
@@ -59,8 +59,16 @@
       };
     }
 
-    attributeChangedCallback() {
-      if (this.isConnected) this.render();
+    attributeChangedCallback(name, oldVal, newVal) {
+      if (!this.isConnected || oldVal === newVal) return;
+      if (['client-id', 'user-id', 'platform', 'api-base'].includes(name)) {
+        this._lastSignalId = 0;
+        this.connectStream();
+        this.sync();
+      } else if (name === 'feed-url') {
+        this.sync();
+      }
+      this.render();
     }
 
     set renderItem(fn) {
@@ -80,6 +88,7 @@
     get _platform() { return (this.getAttribute('platform') || 'web').toLowerCase(); }
     get _feedUrl() { return this.getAttribute('feed-url') || ''; }
     get _markReadUrl() { return this.getAttribute('mark-read-url') || ''; }
+    get _inboxUrl() { return this.getAttribute('inbox-url') || ''; }
     get _theme() { return (this.getAttribute('theme') || 'light').toLowerCase(); }
     get _accent() { return this.getAttribute('accent') || '#09090b'; }
     get _bgColor() { return this.getAttribute('bg-color') || ''; }
@@ -278,6 +287,10 @@
       const mutedVal = this._mutedColor || (dark ? '#a1a1aa' : '#71717a');
       const accentVal = this._accent;
 
+      const viewAllHtml = !isPage && this._inboxUrl
+        ? `<a class="la-view-all" href="${esc(this._inboxUrl)}" target="_blank" rel="noopener noreferrer">View all notifications →</a>`
+        : '';
+
       const footerHtml = this._showBranding
         ? `<div class="la-footer">Powered by <a href="https://layoutaura.com" target="_blank" rel="noopener noreferrer">LayoutAura</a></div>`
         : '';
@@ -293,6 +306,7 @@
             <button type="button" class="la-tab ${this._tab === 'unread' ? 'active' : ''}" data-tab="unread">Unread (${this._unread})</button>
           </div>
           <div class="la-list">${listHtml}</div>
+          ${viewAllHtml}
           ${footerHtml}
         </div>`;
 
@@ -355,6 +369,8 @@
           .la-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
           .la-act { border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
           .la-empty { padding: 36px 20px; text-align: center; font-size: 12px; color: var(--muted); }
+          .la-view-all { display: block; padding: 10px 14px; text-align: center; font-size: 11.5px; font-weight: 700; color: var(--fg); text-decoration: none; border-top: 1px solid var(--border); background: var(--surface); }
+          .la-view-all:hover { opacity: 0.85; }
           .la-footer { padding: 8px 14px; text-align: center; font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--border); }
           .la-footer a { color: var(--fg); font-weight: 700; text-decoration: none; }
           .la-footer a:hover { text-decoration: underline; }
