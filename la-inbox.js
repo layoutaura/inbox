@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.4.1
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.4.2
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
@@ -90,6 +90,7 @@
       this._feedHeaders = {};
       this._toastText = '';
       this._toastTimer = null;
+      this._wasOpen = false;
       this._bc = null;
       this._warnedMissingClientId = false;
       this._onVis = () => {
@@ -451,6 +452,8 @@
       const mutedOpacity = this._textColor && !this._mutedColor ? '0.72' : '1';
       const accentVal = this._accent;
       const inPreview = this._preview;
+      const shouldAnim = !isPage && this._open && !this._wasOpen;
+      this._wasOpen = this._open;
 
       const viewAllHtml = !isPage && this._inboxUrl
         ? `<a class="la-view-all" href="${esc(this._inboxUrl)}">${esc(this._seeMoreLabel)}</a>`
@@ -525,10 +528,10 @@
             display: none;
           }
           .la-panel {
-            background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+            background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius);
             overflow: hidden; display: flex; flex-direction: column;
             box-shadow: 0 22px 54px rgba(0,0,0,${dark ? '0.55' : '0.14'}), 0 2px 8px rgba(0,0,0,0.05);
-            animation: laFadeIn 0.16s ease-out;
+            ${shouldAnim ? 'animation: laFadeIn 0.16s ease-out;' : ''}
           }
           @keyframes laFadeIn {
             from { opacity: 0; transform: translateY(-4px) scale(0.99); }
