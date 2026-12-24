@@ -1,8 +1,9 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>)
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.3.0
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
- * Supports mode="popover" (navbar bell) and mode="page" (full inbox / embed / WebView)
- * Dynamic card views: alert | like | comment | follow | order | story | custom
+ * Hardened: strict client-id gate, DOM-based HTML sanitizer, feedHeaders/credentials,
+ * user-hash passthrough, scroll preservation, optimistic rollback, BroadcastChannel sync,
+ * seen-vs-read badge clearing, toast popup, and customizable see-more-label / show-branding.
  */
 (function () {
   if (customElements.get('la-inbox')) return;
@@ -15,13 +16,43 @@
       .replace(/"/g, '&quot;');
   }
 
+  // Real DOM-based allowlist sanitizer (safe against malformed tag & SVG/math bypasses)
   function sanitizeHtml(html) {
-    return String(html == null ? '' : html)
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-      .replace(/<object[\s\S]*?<\/object>/gi, '')
-      .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/javascript\s*:/gi, '');
+    const allowedTags = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'BR', 'SPAN', 'CODE', 'A']);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(html == null ? '' : html);
+
+    function walk(node) {
+      const children = Array.from(node.childNodes);
+      for (const child of children) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          if (!allowedTags.has(child.tagName)) {
+            const text = document.createTextNode(child.textContent || '');
+            node.replaceChild(text, child);
+            continue;
+          }
+          for (const attr of Array.from(child.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (child.tagName === 'A' && name === 'href') {
+              const val = (attr.value || '').trim();
+              if (!/^https?:\/\//i.test(val) && !val.startsWith('/') && !val.startsWith('#')) {
+                child.removeAttribute(attr.name);
+              } else {
+                child.setAttribute('rel', 'noopener noreferrer');
+                child.setAttribute('target', '_blank');
+              }
+            } else if (name !== 'rel' && name !== 'target') {
+              child.removeAttribute(attr.name);
+            }
+          }
+          walk(child);
+        } else if (child.nodeType === Node.COMMENT_NODE) {
+          node.removeChild(child);
+        }
+      }
+    }
+    walk(tpl.content);
+    return tpl.innerHTML;
   }
 
   function timeAgo(ts) {
@@ -38,9 +69,9 @@
   class LayoutAuraInbox extends HTMLElement {
     static get observedAttributes() {
       return [
-        'mode', 'client-id', 'user-id', 'platform', 'feed-url', 'mark-read-url', 'inbox-url', 'see-more-label',
-        'theme', 'accent', 'bg-color', 'text-color', 'muted-color', 'radius',
-        'show-branding', 'allow-html', 'title', 'api-base',
+        'mode', 'client-id', 'user-id', 'user-hash', 'platform', 'feed-url', 'mark-read-url',
+        'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
+        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base',
       ];
     }
 
@@ -49,23 +80,36 @@
       this.attachShadow({ mode: 'open' });
       this._items = [];
       this._unread = 0;
+      this._unseen = 0;
       this._tab = 'all';
       this._open = false;
       this._es = null;
       this._lastSignalId = 0;
       this._renderItem = null;
+      this._feedHeaders = {};
+      this._toastText = '';
+      this._toastTimer = null;
+      this._bc = null;
       this._onVis = () => {
-        if (document.visibilityState === 'visible') this.sync();
+        if (document.visibilityState === 'visible' && this._clientId) this.sync();
       };
     }
 
     attributeChangedCallback(name, oldVal, newVal) {
       if (!this.isConnected || oldVal === newVal) return;
-      if (['client-id', 'user-id', 'platform', 'api-base'].includes(name)) {
+      if (['client-id', 'user-id', 'user-hash', 'platform', 'api-base'].includes(name)) {
         this._lastSignalId = 0;
-        this.connectStream();
-        this.sync();
-      } else if (name === 'feed-url') {
+        if (!this._clientId) {
+          this._items = [];
+          this._unread = 0;
+          this._unseen = 0;
+          if (this._es) { this._es.close(); this._es = null; }
+        } else {
+          this.setupBroadcast();
+          this.connectStream();
+          this.sync();
+        }
+      } else if (name === 'feed-url' && this._clientId) {
         this.sync();
       }
       this.render();
@@ -76,20 +120,27 @@
       this.render();
     }
 
+    set feedHeaders(hdrs) {
+      this._feedHeaders = hdrs && typeof hdrs === 'object' ? { ...hdrs } : {};
+    }
+
     set items(list) {
       this._items = Array.isArray(list) ? list : [];
       this._unread = this._items.filter((i) => !i.read).length;
+      this._unseen = this._open ? 0 : this._unread;
       this.render();
     }
 
     get _mode() { return (this.getAttribute('mode') || 'popover').toLowerCase(); }
-    get _clientId() { return this.getAttribute('client-id') || ''; }
-    get _userId() { return this.getAttribute('user-id') || ''; }
+    get _clientId() { return (this.getAttribute('client-id') || '').trim(); }
+    get _userId() { return (this.getAttribute('user-id') || '').trim(); }
+    get _userHash() { return (this.getAttribute('user-hash') || '').trim(); }
     get _platform() { return (this.getAttribute('platform') || 'web').toLowerCase(); }
     get _feedUrl() { return this.getAttribute('feed-url') || ''; }
     get _markReadUrl() { return this.getAttribute('mark-read-url') || ''; }
     get _inboxUrl() { return this.getAttribute('inbox-url') || ''; }
     get _seeMoreLabel() { return this.getAttribute('see-more-label') || 'See more →'; }
+    get _credentials() { return this.getAttribute('credentials') || 'same-origin'; }
     get _theme() { return (this.getAttribute('theme') || 'light').toLowerCase(); }
     get _accent() { return this.getAttribute('accent') || '#09090b'; }
     get _bgColor() { return this.getAttribute('bg-color') || ''; }
@@ -102,10 +153,46 @@
     get _apiBase() { return (this.getAttribute('api-base') || 'https://layoutaura.com/api').replace(/\/+$/, ''); }
     get _storageKey() { return `la_inbox_sync_${this._clientId}_${this._userId || 'anon'}`; }
 
+    setupBroadcast() {
+      if (this._bc) { try { this._bc.close(); } catch (_) {} this._bc = null; }
+      if (typeof BroadcastChannel === 'undefined' || !this._clientId) return;
+      try {
+        this._bc = new BroadcastChannel(`la_inbox_${this._clientId}_${this._userId || 'anon'}`);
+        this._bc.onmessage = (ev) => {
+          const msg = ev.data || {};
+          if (msg.type === 'read') {
+            this._items = this._items.map((it) =>
+              msg.id === 'all' || String(it.id) === String(msg.id) ? { ...it, read: true } : it
+            );
+            this._unread = this._items.filter((i) => !i.read).length;
+            this._unseen = this._open ? 0 : this._unread;
+            this.render();
+          } else if (msg.type === 'seen') {
+            this._unseen = 0;
+            this.render();
+          }
+        };
+      } catch (_) {}
+    }
+
+    showToast(text) {
+      if (this._open || this._mode === 'page') return;
+      this._toastText = text;
+      clearTimeout(this._toastTimer);
+      this.render();
+      this._toastTimer = setTimeout(() => {
+        this._toastText = '';
+        this.render();
+      }, 3500);
+    }
+
     connectedCallback() {
       this.render();
-      this.sync();
-      this.connectStream();
+      if (this._clientId) {
+        this.setupBroadcast();
+        this.sync();
+        this.connectStream();
+      }
       document.addEventListener('visibilitychange', this._onVis);
       this._outsideClick = (e) => {
         if (this._mode === 'popover' && this._open && !this.contains(e.target)) {
@@ -117,16 +204,16 @@
     }
 
     disconnectedCallback() {
-      if (this._es) {
-        this._es.close();
-        this._es = null;
-      }
+      if (this._es) { this._es.close(); this._es = null; }
+      if (this._bc) { try { this._bc.close(); } catch (_) {} this._bc = null; }
+      clearTimeout(this._toastTimer);
       document.removeEventListener('visibilitychange', this._onVis);
       if (this._outsideClick) document.removeEventListener('click', this._outsideClick);
     }
 
     async sync(notificationId) {
-      if (!this._feedUrl) return;
+      // Strict client-id gate: do not fetch without client-id
+      if (!this._clientId || !this._feedUrl) return;
       try {
         const lastSync = localStorage.getItem(this._storageKey) || '';
         const sep = this._feedUrl.includes('?') ? '&' : '?';
@@ -135,9 +222,13 @@
         if (this._platform) params.set('platform', this._platform);
         if (notificationId) params.set('notification_id', notificationId);
         if (lastSync) params.set('since', lastSync);
-        const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`);
+        const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`, {
+          headers: { ...this._feedHeaders },
+          credentials: this._credentials,
+        });
         if (!res.ok) return;
         const data = await res.json();
+        const prevUnread = this._unread;
         if (Array.isArray(data.items)) {
           this._items = data.items;
           this._unread = typeof data.unread === 'number'
@@ -146,6 +237,11 @@
         } else if (Array.isArray(data)) {
           this._items = data;
           this._unread = data.filter((i) => !i.read).length;
+        }
+        this._unseen = this._open ? 0 : this._unread;
+        if (notificationId && this._unread > prevUnread) {
+          const newest = this._items.find((i) => String(i.id) === String(notificationId)) || this._items[0];
+          this.showToast(newest?.title || 'New notification received');
         }
         try { localStorage.setItem(this._storageKey, new Date().toISOString()); } catch (_) {}
         this.render();
@@ -161,6 +257,7 @@
         mode: this._userId ? 'registered' : 'anonymous',
       });
       if (this._userId) params.set('user_id', this._userId);
+      if (this._userHash) params.set('user_hash', this._userHash);
       if (this._lastSignalId > 0) params.set('last_signal_id', String(this._lastSignalId));
 
       const es = new EventSource(`${this._apiBase}/inbox/stream?${params.toString()}`);
@@ -190,18 +287,38 @@
     }
 
     async markRead(id) {
-      this._items = this._items.map((it) => (id === 'all' || String(it.id) === String(id) ? { ...it, read: true } : it));
+      // Snapshot for optimistic rollback
+      const prevItems = this._items;
+      const prevUnread = this._unread;
+
+      this._items = this._items.map((it) =>
+        id === 'all' || String(it.id) === String(id) ? { ...it, read: true } : it
+      );
       this._unread = this._items.filter((i) => !i.read).length;
+      this._unseen = this._open ? 0 : this._unread;
       this.render();
       this.dispatchEvent(new CustomEvent('la:read', { detail: { id }, bubbles: true, composed: true }));
-      if (this._markReadUrl) {
-        try {
-          await fetch(this._markReadUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, user_id: this._userId }),
-          });
-        } catch (_) {}
+
+      if (!this._markReadUrl) {
+        if (this._bc) this._bc.postMessage({ type: 'read', id });
+        return;
+      }
+
+      try {
+        const res = await fetch(this._markReadUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: this._credentials,
+          body: JSON.stringify({ id, user_id: this._userId }),
+        });
+        if (!res.ok) throw new Error('mark-read failed');
+        if (this._bc) this._bc.postMessage({ type: 'read', id });
+      } catch (_) {
+        // Rollback UI cleanly on failure
+        this._items = prevItems;
+        this._unread = prevUnread;
+        this._unseen = this._open ? 0 : this._unread;
+        this.render();
       }
     }
 
@@ -276,12 +393,18 @@
     }
 
     render() {
+      // Preserve scroll position so live pings never jump the list
+      const prevList = this.shadowRoot.querySelector('.la-list');
+      const prevScroll = prevList ? prevList.scrollTop : 0;
+
       const dark = this._theme === 'dark';
       const isPage = this._mode === 'page';
       const filtered = this._tab === 'unread' ? this._items.filter((i) => !i.read) : this._items;
-      const listHtml = filtered.length
-        ? filtered.map((it) => this._renderCard(it)).join('')
-        : `<div class="la-empty">No ${this._tab === 'unread' ? 'unread ' : ''}notifications yet.</div>`;
+      const listHtml = !this._clientId && this._feedUrl
+        ? `<div class="la-empty">Enter a valid <code>client-id</code> to load notifications.</div>`
+        : filtered.length
+          ? filtered.map((it) => this._renderCard(it)).join('')
+          : `<div class="la-empty">No ${this._tab === 'unread' ? 'unread ' : ''}notifications yet.</div>`;
 
       const bgVal = this._bgColor || (dark ? '#09090b' : '#ffffff');
       const fgVal = this._textColor || (dark ? '#fafafa' : '#09090b');
@@ -294,6 +417,10 @@
 
       const footerHtml = this._showBranding
         ? `<div class="la-footer">Powered by <a href="https://layoutaura.com" target="_blank" rel="noopener noreferrer">LayoutAura</a></div>`
+        : '';
+
+      const toastHtml = !isPage && this._toastText
+        ? `<div class="la-toast">🔔 ${esc(this._toastText)}</div>`
         : '';
 
       const panelHtml = `
@@ -335,6 +462,11 @@
             position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px;
             border-radius: 999px; background: #ef4444; color: #fff; font-size: 10px; font-weight: 700;
             display: flex; align-items: center; justify-content: center; padding: 0 5px;
+          }
+          .la-toast {
+            position: absolute; right: 0; top: 48px; background: #09090b; color: #fff;
+            padding: 8px 12px; border-radius: 12px; font-size: 11.5px; font-weight: 600;
+            white-space: nowrap; box-shadow: 0 12px 30px rgba(0,0,0,0.22); z-index: 9999;
           }
           .la-panel {
             background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
@@ -380,13 +512,25 @@
           ? panelHtml
           : `<button type="button" class="la-bell" aria-label="Notifications">
                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-               ${this._unread > 0 ? `<span class="la-badge">${this._unread > 99 ? '99+' : this._unread}</span>` : ''}
+               ${this._unseen > 0 ? `<span class="la-badge">${this._unseen > 99 ? '99+' : this._unseen}</span>` : ''}
              </button>
+             ${toastHtml}
              ${this._open ? panelHtml : ''}`
         }`;
 
+      const nextList = this.shadowRoot.querySelector('.la-list');
+      if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll;
+
       const bell = this.shadowRoot.querySelector('.la-bell');
-      if (bell) bell.addEventListener('click', (e) => { e.stopPropagation(); this._open = !this._open; this.render(); });
+      if (bell) bell.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._open = !this._open;
+        if (this._open) {
+          this._unseen = 0; // Seen clears badge while keeping unread highlight
+          if (this._bc) this._bc.postMessage({ type: 'seen' });
+        }
+        this.render();
+      });
 
       const markAll = this.shadowRoot.querySelector('.la-mark-all');
       if (markAll) markAll.addEventListener('click', () => this.markRead('all'));
