@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.4.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.4.1
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
@@ -217,7 +217,7 @@
       }
       document.addEventListener('visibilitychange', this._onVis);
       this._outsideClick = (e) => {
-        if (this._mode === 'popover' && this._open && !this.contains(e.target)) {
+        if (this._mode === 'popover' && this._open && !this._preview && !this.contains(e.target)) {
           this._open = false;
           this.render();
         }
@@ -546,7 +546,7 @@
           }
           .la-header {
             display: flex; align-items: center; justify-content: space-between; gap: 10px;
-            padding: 14px 16px; border-bottom: 1px solid var(--border);
+            padding: 14px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0;
           }
           .la-header-title {
             font-size: 14.5px; font-weight: 800; letter-spacing: -0.01em;
@@ -563,8 +563,9 @@
           }
           .la-mark-all:hover { background: var(--surface-hover); }
           .la-tabs {
-            display: flex; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border);
-            overflow-x: auto; scrollbar-width: none;
+            display: flex; align-items: center; gap: 6px; padding: 10px 16px;
+            border-bottom: 1px solid var(--border); flex-shrink: 0;
+            overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
           }
           .la-tabs::-webkit-scrollbar { display: none; }
           .la-tab {
@@ -579,7 +580,7 @@
             box-shadow: 0 3px 10px rgba(0,0,0,0.14);
           }
           .la-list {
-            overflow-y: auto; flex: 1; min-height: 0;
+            overflow-y: auto; flex: 1 1 auto; min-height: 120px;
             max-height: ${isPage ? 'none' : 'min(390px, 56vh)'};
             -webkit-overflow-scrolling: touch;
           }
@@ -637,11 +638,11 @@
           .la-view-all {
             display: block; padding: 11px 14px; text-align: center; font-size: 12px; font-weight: 700;
             color: var(--fg); text-decoration: none; border-top: 1px solid var(--border);
-            background: var(--surface); transition: background 0.15s;
+            background: var(--surface); transition: background 0.15s; flex-shrink: 0;
           }
           .la-view-all:hover { background: var(--surface-hover); }
           .la-footer {
-            padding: 9px 14px; text-align: center; font-size: 10.5px;
+            padding: 9px 14px; text-align: center; font-size: 10.5px; flex-shrink: 0;
             color: var(--muted); opacity: var(--muted-op); border-top: 1px solid var(--border);
             background: var(--bg);
           }
