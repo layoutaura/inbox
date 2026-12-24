@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.4.3
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.4.4
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
@@ -56,6 +56,40 @@
     return tpl.innerHTML;
   }
 
+  function sanitizeIcon(raw) {
+    const allowed = new Set(['SVG', 'PATH', 'CIRCLE', 'ELLIPSE', 'RECT', 'LINE', 'POLYLINE', 'POLYGON', 'G', 'SPAN', 'I', 'IMG']);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(raw == null ? '' : raw);
+
+    function walk(node) {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const tag = child.tagName.toUpperCase();
+          if (!allowed.has(tag)) {
+            node.removeChild(child);
+            continue;
+          }
+          for (const attr of Array.from(child.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith('on') || name === 'style' && /expression|javascript/i.test(attr.value || '')) {
+              child.removeAttribute(attr.name);
+            } else if (tag === 'IMG' && name === 'src') {
+              const v = (attr.value || '').trim();
+              if (!/^https?:\/\//i.test(v) && !v.startsWith('/') && !v.startsWith('data:image/')) {
+                child.removeAttribute(attr.name);
+              }
+            }
+          }
+          walk(child);
+        } else if (child.nodeType === Node.COMMENT_NODE) {
+          node.removeChild(child);
+        }
+      }
+    }
+    walk(tpl.content);
+    return tpl.innerHTML.trim();
+  }
+
   function timeAgo(ts) {
     if (!ts) return '';
     const d = new Date(ts);
@@ -72,7 +106,7 @@
       return [
         'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url', 'mark-read-url',
         'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
-        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base', 'preview', 'ignore-server-config',
+        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'bell-icon', 'title', 'api-base', 'preview', 'ignore-server-config',
       ];
     }
 
@@ -176,6 +210,12 @@
       if (this._serverConfig && typeof this._serverConfig.allow_html === 'boolean') return this._serverConfig.allow_html;
       const v = (this.getAttribute('allow-html') ?? 'false').toString().trim().toLowerCase();
       return ['true', '1', 'yes', 'on'].includes(v);
+    }
+    get _bellIcon() {
+      if (this._serverConfig && typeof this._serverConfig.bell_icon === 'string' && this._serverConfig.bell_icon.trim() !== '') {
+        return this._serverConfig.bell_icon.trim();
+      }
+      return (this.getAttribute('bell-icon') || '').trim();
     }
     get _title() { return this.getAttribute('title') || 'Notifications'; }
     get _apiBase() { return (this.getAttribute('api-base') || 'https://layoutaura.com/api').replace(/\/+$/, ''); }
@@ -493,6 +533,9 @@
         ? `<a class="la-view-all" href="${esc(this._inboxUrl)}">${esc(this._seeMoreLabel)}</a>`
         : '';
 
+      const defaultBellSvg = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`;
+      const bellIconHtml = this._bellIcon ? (sanitizeIcon(this._bellIcon) || esc(this._bellIcon)) : defaultBellSvg;
+
       const footerHtml = this._showBranding
         ? `<div class="la-footer">Powered by <a href="https://layoutaura.com" target="_blank" rel="noopener noreferrer">LayoutAura</a></div>`
         : '';
@@ -536,6 +579,7 @@
             max-width: 100%;
             color: var(--fg);
           }
+          .la-bell svg, .la-bell img { width: 18px; height: 18px; display: block; object-fit: contain; }
           .la-bell {
             position: relative; width: 42px; height: 42px; border-radius: 13px;
             border: 1px solid var(--border); background: var(--bg); color: var(--fg);
@@ -712,7 +756,7 @@
         ${isPage
           ? panelHtml
           : `<button type="button" class="la-bell" aria-label="Notifications" aria-expanded="${this._open ? 'true' : 'false'}">
-               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+               <slot name="icon">${bellIconHtml}</slot>
                ${this._unseen > 0 ? `<span class="la-badge">${this._unseen > 99 ? '99+' : this._unseen}</span>` : ''}
              </button>
              ${toastHtml}
