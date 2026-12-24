@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.3.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.3.1
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Hardened: strict client-id gate, DOM-based HTML sanitizer, feedHeaders/credentials,
  * user-hash passthrough, scroll preservation, optimistic rollback, BroadcastChannel sync,
@@ -71,7 +71,7 @@
       return [
         'mode', 'client-id', 'user-id', 'user-hash', 'platform', 'feed-url', 'mark-read-url',
         'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
-        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base',
+        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base', 'preview',
       ];
     }
 
@@ -151,6 +151,7 @@
     get _allowHtml() { return (this.getAttribute('allow-html') || 'false').toLowerCase() === 'true'; }
     get _title() { return this.getAttribute('title') || 'Notifications'; }
     get _apiBase() { return (this.getAttribute('api-base') || 'https://layoutaura.com/api').replace(/\/+$/, ''); }
+    get _preview() { return (this.getAttribute('preview') || 'false').toLowerCase() === 'true'; }
     get _storageKey() { return `la_inbox_sync_${this._clientId}_${this._userId || 'anon'}`; }
 
     setupBroadcast() {
@@ -400,8 +401,14 @@
       const dark = this._theme === 'dark';
       const isPage = this._mode === 'page';
       const filtered = this._tab === 'unread' ? this._items.filter((i) => !i.read) : this._items;
-      const listHtml = !this._clientId && this._feedUrl
-        ? `<div class="la-empty">Enter a valid <code>client-id</code> to load notifications.</div>`
+      const listHtml = (!this._clientId && !this._preview)
+        ? `<div class="la-unconfigured">
+             <div class="la-stamp">
+               <span class="la-stamp-brand">LAYOUTAURA</span>
+               <span class="la-stamp-text">API NOT CONFIGURED</span>
+             </div>
+             <div class="la-unconfigured-msg">Add a valid <code>client-id</code> attribute to connect live notifications.</div>
+           </div>`
         : filtered.length
           ? filtered.map((it) => this._renderCard(it)).join('')
           : `<div class="la-empty">No ${this._tab === 'unread' ? 'unread ' : ''}notifications yet.</div>`;
@@ -502,6 +509,19 @@
           .la-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
           .la-act { border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
           .la-empty { padding: 36px 20px; text-align: center; font-size: 12px; color: var(--muted); }
+          .la-unconfigured { padding: 34px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; }
+          .la-stamp {
+            display: inline-flex; flex-direction: column; align-items: center; gap: 2px;
+            padding: 10px 18px; border: 2.5px solid #dc2626; border-radius: 10px;
+            color: #dc2626; background: rgba(220, 38, 38, 0.06);
+            box-shadow: inset 0 0 0 1px rgba(220, 38, 38, 0.25);
+            transform: rotate(-3deg); letter-spacing: 0.08em; text-transform: uppercase;
+            user-select: none;
+          }
+          .la-stamp-brand { font-size: 9px; font-weight: 800; letter-spacing: 0.16em; opacity: 0.9; }
+          .la-stamp-text { font-size: 13px; font-weight: 900; line-height: 1.2; }
+          .la-unconfigured-msg { font-size: 11.5px; color: #dc2626; max-width: 260px; line-height: 1.45; }
+          .la-unconfigured-msg code { background: rgba(220, 38, 38, 0.1); padding: 1px 5px; border-radius: 5px; font-weight: 700; }
           .la-view-all { display: block; padding: 10px 14px; text-align: center; font-size: 11.5px; font-weight: 700; color: var(--fg); text-decoration: none; border-top: 1px solid var(--border); background: var(--surface); }
           .la-view-all:hover { opacity: 0.85; }
           .la-footer { padding: 8px 14px; text-align: center; font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--border); }
