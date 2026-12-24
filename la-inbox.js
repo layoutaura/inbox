@@ -1,9 +1,10 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.3.2
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.4.0
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
- * Hardened: strict client-id gate, DOM-based HTML sanitizer, feedHeaders/credentials,
- * user-hash passthrough, scroll preservation, optimistic rollback, BroadcastChannel sync,
- * seen-vs-read badge clearing, toast popup, and customizable see-more-label / show-branding.
+ * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
+ * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
+ * UX: scroll preservation, optimistic rollback, BroadcastChannel cross-tab sync,
+ * seen-vs-read badge clearing, floating toast, keyboard nav (Esc), and mobile-responsive layout.
  */
 (function () {
   if (customElements.get('la-inbox')) return;
@@ -69,7 +70,7 @@
   class LayoutAuraInbox extends HTMLElement {
     static get observedAttributes() {
       return [
-        'mode', 'client-id', 'user-id', 'user-hash', 'platform', 'feed-url', 'mark-read-url',
+        'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url', 'mark-read-url',
         'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
         'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base', 'preview',
       ];
@@ -98,7 +99,7 @@
 
     attributeChangedCallback(name, oldVal, newVal) {
       if (!this.isConnected || oldVal === newVal) return;
-      if (['client-id', 'user-id', 'user-hash', 'platform', 'api-base'].includes(name)) {
+      if (['client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'api-base'].includes(name)) {
         this._lastSignalId = 0;
         if (!this._clientId) {
           this._items = [];
@@ -136,6 +137,7 @@
     get _clientId() { return (this.getAttribute('client-id') || '').trim(); }
     get _userId() { return (this.getAttribute('user-id') || '').trim(); }
     get _userHash() { return (this.getAttribute('user-hash') || '').trim(); }
+    get _authToken() { return (this.getAttribute('auth-token') || '').trim(); }
     get _platform() { return (this.getAttribute('platform') || 'web').toLowerCase(); }
     get _feedUrl() { return this.getAttribute('feed-url') || ''; }
     get _markReadUrl() { return this.getAttribute('mark-read-url') || ''; }
@@ -148,8 +150,14 @@
     get _textColor() { return this.getAttribute('text-color') || ''; }
     get _mutedColor() { return this.getAttribute('muted-color') || ''; }
     get _radius() { return this.getAttribute('radius') || '20px'; }
-    get _showBranding() { return (this.getAttribute('show-branding') || 'true').toLowerCase() !== 'false'; }
-    get _allowHtml() { return (this.getAttribute('allow-html') || 'false').toLowerCase() === 'true'; }
+    get _showBranding() {
+      const v = (this.getAttribute('show-branding') ?? 'true').toString().trim().toLowerCase();
+      return !['false', '0', 'no', 'off'].includes(v);
+    }
+    get _allowHtml() {
+      const v = (this.getAttribute('allow-html') ?? 'false').toString().trim().toLowerCase();
+      return ['true', '1', 'yes', 'on'].includes(v);
+    }
     get _title() { return this.getAttribute('title') || 'Notifications'; }
     get _apiBase() { return (this.getAttribute('api-base') || 'https://layoutaura.com/api').replace(/\/+$/, ''); }
     get _preview() { return (this.getAttribute('preview') || 'false').toLowerCase() === 'true'; }
@@ -214,6 +222,13 @@
           this.render();
         }
       };
+      this._onKey = (e) => {
+        if (e.key === 'Escape' && this._mode === 'popover' && this._open) {
+          this._open = false;
+          this.render();
+        }
+      };
+      document.addEventListener('keydown', this._onKey);
       document.addEventListener('click', this._outsideClick);
     }
 
@@ -222,6 +237,7 @@
       if (this._bc) { try { this._bc.close(); } catch (_) {} this._bc = null; }
       clearTimeout(this._toastTimer);
       document.removeEventListener('visibilitychange', this._onVis);
+      if (this._onKey) document.removeEventListener('keydown', this._onKey);
       if (this._outsideClick) document.removeEventListener('click', this._outsideClick);
     }
 
@@ -272,6 +288,7 @@
       });
       if (this._userId) params.set('user_id', this._userId);
       if (this._userHash) params.set('user_hash', this._userHash);
+      if (this._authToken) params.set('token', this._authToken);
       if (this._lastSignalId > 0) params.set('last_signal_id', String(this._lastSignalId));
 
       const es = new EventSource(`${this._apiBase}/inbox/stream?${params.toString()}`);
@@ -430,8 +447,10 @@
 
       const bgVal = this._bgColor || (dark ? '#09090b' : '#ffffff');
       const fgVal = this._textColor || (dark ? '#fafafa' : '#09090b');
-      const mutedVal = this._mutedColor || (dark ? '#a1a1aa' : '#71717a');
+      const mutedVal = this._mutedColor || (this._textColor ? this._textColor : (dark ? '#a1a1aa' : '#64748b'));
+      const mutedOpacity = this._textColor && !this._mutedColor ? '0.72' : '1';
       const accentVal = this._accent;
+      const inPreview = this._preview;
 
       const viewAllHtml = !isPage && this._inboxUrl
         ? `<a class="la-view-all" href="${esc(this._inboxUrl)}">${esc(this._seeMoreLabel)}</a>`
@@ -462,69 +481,148 @@
 
       this.shadowRoot.innerHTML = `
         <style>
+          *, *::before, *::after { box-sizing: border-box; }
           :host {
             --bg: ${esc(bgVal)};
-            --surface: ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(9,9,11,0.04)'};
-            --border: ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(9,9,11,0.10)'};
+            --surface: ${dark ? 'rgba(255,255,255,0.07)' : 'rgba(9,9,11,0.04)'};
+            --surface-hover: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(9,9,11,0.055)'};
+            --border: ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(9,9,11,0.09)'};
             --fg: ${esc(fgVal)};
             --muted: ${esc(mutedVal)};
+            --muted-op: ${mutedOpacity};
             --accent: ${esc(accentVal)};
             --radius: ${esc(this._radius)};
             font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             display: ${isPage ? 'block' : 'inline-block'};
             position: relative;
+            width: ${isPage ? '100%' : 'auto'};
+            max-width: 100%;
             color: var(--fg);
           }
           .la-bell {
-            position: relative; width: 40px; height: 40px; border-radius: 12px;
+            position: relative; width: 42px; height: 42px; border-radius: 13px;
             border: 1px solid var(--border); background: var(--bg); color: var(--fg);
             display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+            box-shadow: 0 2px 10px rgba(0,0,0,${dark ? '0.35' : '0.06'});
+            transition: transform 0.15s ease, box-shadow 0.15s ease;
           }
+          .la-bell:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(0,0,0,${dark ? '0.45' : '0.10'}); }
+          .la-bell:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
           .la-badge {
-            position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px;
-            border-radius: 999px; background: #ef4444; color: #fff; font-size: 10px; font-weight: 700;
+            position: absolute; top: -5px; right: -5px; min-width: 19px; height: 19px;
+            border-radius: 999px; background: #ef4444; color: #fff; font-size: 10px; font-weight: 800;
             display: flex; align-items: center; justify-content: center; padding: 0 5px;
+            border: 2px solid var(--bg);
+            box-shadow: 0 2px 6px rgba(239,68,68,0.4);
           }
           .la-toast {
-            position: absolute; right: 0; top: 48px; background: #09090b; color: #fff;
-            padding: 8px 12px; border-radius: 12px; font-size: 11.5px; font-weight: 600;
-            white-space: nowrap; box-shadow: 0 12px 30px rgba(0,0,0,0.22); z-index: 9999;
+            position: absolute; right: 0; top: 50px; background: #09090b; color: #fff;
+            padding: 9px 14px; border-radius: 13px; font-size: 12px; font-weight: 600;
+            white-space: nowrap; max-width: min(300px, 88vw); overflow: hidden; text-overflow: ellipsis;
+            box-shadow: 0 14px 34px rgba(0,0,0,0.28); z-index: 9999;
+          }
+          .la-backdrop {
+            display: none;
           }
           .la-panel {
             background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
-            overflow: hidden; box-shadow: 0 20px 50px rgba(0,0,0,${dark ? '0.5' : '0.12'});
+            overflow: hidden; display: flex; flex-direction: column;
+            box-shadow: 0 22px 54px rgba(0,0,0,${dark ? '0.55' : '0.14'}), 0 2px 8px rgba(0,0,0,0.05);
+            animation: laFadeIn 0.16s ease-out;
           }
-          .la-panel.popover { position: absolute; right: 0; top: 48px; width: min(380px, 92vw); max-height: 520px; display: flex; flex-direction: column; z-index: 9999; }
-          .la-panel.page { width: 100%; max-width: 680px; margin: 0 auto; box-shadow: 0 8px 30px rgba(0,0,0,0.06); }
-          .la-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); }
-          .la-header-title { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-          .la-count { background: var(--accent); color: #fff; font-size: 10px; padding: 2px 7px; border-radius: 999px; }
-          .la-mark-all { background: none; border: 0; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }
-          .la-mark-all:hover { color: var(--fg); }
-          .la-tabs { display: flex; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border); }
-          .la-tab { border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 600; cursor: pointer; }
-          .la-tab.active { background: var(--accent); color: #fff; border-color: transparent; }
-          .la-list { overflow-y: auto; max-height: ${isPage ? 'none' : '400px'}; }
-          .la-card { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background 0.15s; }
-          .la-card:hover { background: var(--surface); }
-          .la-card.unread { background: ${dark ? 'rgba(255,255,255,0.04)' : 'rgba(9,9,11,0.025)'}; }
+          @keyframes laFadeIn {
+            from { opacity: 0; transform: translateY(-4px) scale(0.99); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+          }
+          .la-panel.popover {
+            position: absolute; right: 0; top: 50px;
+            width: min(390px, calc(100vw - 24px));
+            max-height: min(540px, 78vh);
+            z-index: 9999;
+          }
+          .la-panel.page {
+            width: 100%; max-width: 700px; margin: 0 auto;
+            box-shadow: 0 10px 34px rgba(0,0,0,${dark ? '0.35' : '0.06'});
+          }
+          .la-header {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 14px 16px; border-bottom: 1px solid var(--border);
+          }
+          .la-header-title {
+            font-size: 14.5px; font-weight: 800; letter-spacing: -0.01em;
+            display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--fg);
+          }
+          .la-count {
+            background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 700;
+            padding: 2px 8px; border-radius: 999px; flex-shrink: 0;
+          }
+          .la-mark-all {
+            background: var(--surface); border: 1px solid var(--border); color: var(--fg);
+            border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 600;
+            cursor: pointer; white-space: nowrap; transition: background 0.15s;
+          }
+          .la-mark-all:hover { background: var(--surface-hover); }
+          .la-tabs {
+            display: flex; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border);
+            overflow-x: auto; scrollbar-width: none;
+          }
+          .la-tabs::-webkit-scrollbar { display: none; }
+          .la-tab {
+            border: 1px solid var(--border); background: transparent; color: var(--muted);
+            opacity: var(--muted-op); border-radius: 999px; padding: 5px 13px;
+            font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+            transition: all 0.15s ease;
+          }
+          .la-tab:hover { background: var(--surface); opacity: 1; }
+          .la-tab.active {
+            background: var(--accent); color: #fff; border-color: transparent; opacity: 1;
+            box-shadow: 0 3px 10px rgba(0,0,0,0.14);
+          }
+          .la-list {
+            overflow-y: auto; flex: 1; min-height: 0;
+            max-height: ${isPage ? 'none' : 'min(390px, 56vh)'};
+            -webkit-overflow-scrolling: touch;
+          }
+          .la-card {
+            padding: 13px 16px; border-bottom: 1px solid var(--border);
+            cursor: pointer; transition: background 0.14s ease;
+          }
+          .la-card:last-child { border-bottom: 0; }
+          .la-card:hover { background: var(--surface-hover); }
+          .la-card.unread { background: ${dark ? 'rgba(255,255,255,0.045)' : 'rgba(9,9,11,0.024)'}; }
           .la-row { display: flex; gap: 12px; align-items: flex-start; }
-          .la-avatar, .la-avatar-fallback, .la-icon { width: 38px; height: 38px; border-radius: 999px; flex-shrink: 0; object-fit: cover; display: flex; align-items: center; justify-content: center; background: var(--surface); font-size: 15px; font-weight: 700; }
+          .la-avatar, .la-avatar-fallback, .la-icon {
+            width: 38px; height: 38px; border-radius: 999px; flex-shrink: 0; object-fit: cover;
+            display: flex; align-items: center; justify-content: center;
+            background: var(--surface); color: var(--fg); font-size: 14px; font-weight: 800;
+            border: 1px solid var(--border);
+          }
           .la-thumb { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; flex-shrink: 0; }
-          .la-banner { width: 100%; height: 140px; object-fit: cover; border-radius: 12px; margin-bottom: 10px; }
-          .la-body { flex: 1; min-width: 0; }
+          .la-banner { width: 100%; height: 150px; object-fit: cover; border-radius: 12px; margin-bottom: 10px; }
+          .la-body { flex: 1; min-width: 0; word-break: break-word; }
           .la-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-          .la-title { font-size: 12.5px; font-weight: 700; }
-          .la-pill { font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--fg); }
-          .la-text { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
-          .la-text strong { color: var(--fg); }
-          .la-text a { color: var(--fg); text-decoration: underline; }
-          .la-meta { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
-          .la-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--accent); margin-top: 6px; flex-shrink: 0; }
-          .la-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-          .la-act { border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
-          .la-empty { padding: 36px 20px; text-align: center; font-size: 12px; color: var(--muted); }
-          .la-unconfigured { padding: 28px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+          .la-title { font-size: 12.8px; font-weight: 700; color: var(--fg); line-height: 1.35; }
+          .la-pill {
+            font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+            background: var(--surface); color: var(--fg); border: 1px solid var(--border);
+          }
+          .la-text { font-size: 12px; color: var(--muted); opacity: var(--muted-op); margin-top: 2px; line-height: 1.48; }
+          .la-text strong { color: var(--fg); opacity: 1; }
+          .la-text a { color: var(--fg); opacity: 1; text-decoration: underline; }
+          .la-meta { font-size: 10.5px; color: var(--muted); opacity: var(--muted-op); margin-top: 5px; }
+          .la-dot {
+            width: 8px; height: 8px; border-radius: 999px; background: var(--accent);
+            margin-top: 7px; flex-shrink: 0;
+          }
+          .la-actions { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
+          .la-act {
+            border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+            border-radius: 9px; padding: 5px 11px; font-size: 11px; font-weight: 600;
+            cursor: pointer; transition: background 0.14s, transform 0.12s;
+          }
+          .la-act:hover { background: var(--surface); transform: translateY(-0.5px); }
+          .la-empty { padding: 40px 20px; text-align: center; font-size: 12.5px; color: var(--muted); opacity: var(--muted-op); }
+          .la-unconfigured { padding: 30px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
           .la-unconfigured-badge {
             display: inline-flex; align-items: center; gap: 6px;
             padding: 5px 12px; border-radius: 999px;
@@ -535,22 +633,60 @@
           }
           .la-unconfigured-msg { font-size: 12px; color: var(--fg); max-width: 280px; line-height: 1.45; }
           .la-unconfigured-msg code { background: var(--surface); padding: 1px 5px; border-radius: 5px; font-weight: 700; font-size: 11px; }
-          .la-unconfigured-hint { font-size: 10.5px; color: var(--muted); }
-          .la-view-all { display: block; padding: 10px 14px; text-align: center; font-size: 11.5px; font-weight: 700; color: var(--fg); text-decoration: none; border-top: 1px solid var(--border); background: var(--surface); }
-          .la-view-all:hover { opacity: 0.85; }
-          .la-footer { padding: 8px 14px; text-align: center; font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--border); }
-          .la-footer a { color: var(--fg); font-weight: 700; text-decoration: none; }
+          .la-unconfigured-hint { font-size: 10.5px; color: var(--muted); opacity: var(--muted-op); }
+          .la-view-all {
+            display: block; padding: 11px 14px; text-align: center; font-size: 12px; font-weight: 700;
+            color: var(--fg); text-decoration: none; border-top: 1px solid var(--border);
+            background: var(--surface); transition: background 0.15s;
+          }
+          .la-view-all:hover { background: var(--surface-hover); }
+          .la-footer {
+            padding: 9px 14px; text-align: center; font-size: 10.5px;
+            color: var(--muted); opacity: var(--muted-op); border-top: 1px solid var(--border);
+            background: var(--bg);
+          }
+          .la-footer a { color: var(--fg); opacity: 1; font-weight: 700; text-decoration: none; }
           .la-footer a:hover { text-decoration: underline; }
+          @media (max-width: 640px) {
+            .la-panel.popover {
+              position: ${inPreview ? 'absolute' : 'fixed'};
+              left: ${inPreview ? 'auto' : '12px'};
+              right: ${inPreview ? '0' : '12px'};
+              bottom: ${inPreview ? 'auto' : '12px'};
+              top: ${inPreview ? '50px' : 'auto'};
+              width: ${inPreview ? 'min(320px, 84vw)' : 'auto'};
+              max-height: ${inPreview ? '460px' : '78vh'};
+              border-radius: ${inPreview ? 'var(--radius)' : '20px'};
+            }
+            .la-backdrop.open {
+              display: ${inPreview ? 'none' : 'block'};
+              position: fixed; inset: 0; background: rgba(9,9,11,0.42);
+              backdrop-filter: blur(2px); z-index: 9998;
+            }
+            .la-panel.page { border-radius: 16px; }
+            .la-header { padding: 12px 14px; }
+            .la-tabs { padding: 8px 14px; }
+            .la-card { padding: 12px 14px; }
+            .la-banner { height: 130px; }
+            .la-list { max-height: ${isPage ? 'none' : '58vh'}; }
+          }
         </style>
         ${isPage
           ? panelHtml
-          : `<button type="button" class="la-bell" aria-label="Notifications">
+          : `<button type="button" class="la-bell" aria-label="Notifications" aria-expanded="${this._open ? 'true' : 'false'}">
                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
                ${this._unseen > 0 ? `<span class="la-badge">${this._unseen > 99 ? '99+' : this._unseen}</span>` : ''}
              </button>
              ${toastHtml}
-             ${this._open ? panelHtml : ''}`
+             ${this._open ? `<div class="la-backdrop open"></div>${panelHtml}` : ''}`
         }`;
+
+      const backdrop = this.shadowRoot.querySelector('.la-backdrop');
+      if (backdrop) backdrop.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._open = false;
+        this.render();
+      });
 
       const nextList = this.shadowRoot.querySelector('.la-list');
       if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll;
