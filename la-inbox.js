@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.4.2
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.4.3
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
@@ -72,7 +72,7 @@
       return [
         'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url', 'mark-read-url',
         'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
-        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base', 'preview',
+        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'title', 'api-base', 'preview', 'ignore-server-config',
       ];
     }
 
@@ -91,6 +91,7 @@
       this._toastText = '';
       this._toastTimer = null;
       this._wasOpen = false;
+      this._serverConfig = null;
       this._bc = null;
       this._warnedMissingClientId = false;
       this._onVis = () => {
@@ -106,9 +107,11 @@
           this._items = [];
           this._unread = 0;
           this._unseen = 0;
+          this._serverConfig = null;
           if (this._es) { this._es.close(); this._es = null; }
         } else {
           this.setupBroadcast();
+          this.fetchServerConfig();
           this.connectStream();
           this.sync();
         }
@@ -145,17 +148,32 @@
     get _inboxUrl() { return this.getAttribute('inbox-url') || ''; }
     get _seeMoreLabel() { return this.getAttribute('see-more-label') || 'See more →'; }
     get _credentials() { return this.getAttribute('credentials') || 'same-origin'; }
-    get _theme() { return (this.getAttribute('theme') || 'light').toLowerCase(); }
-    get _accent() { return this.getAttribute('accent') || '#09090b'; }
-    get _bgColor() { return this.getAttribute('bg-color') || ''; }
-    get _textColor() { return this.getAttribute('text-color') || ''; }
+    get _ignoreServerConfig() { return (this.getAttribute('ignore-server-config') || 'false').toLowerCase() === 'true'; }
+    get _theme() {
+      if (this._serverConfig && this._serverConfig.theme) return String(this._serverConfig.theme).toLowerCase();
+      return (this.getAttribute('theme') || 'light').toLowerCase();
+    }
+    get _accent() {
+      if (this._serverConfig && this._serverConfig.accent) return String(this._serverConfig.accent);
+      return this.getAttribute('accent') || '#09090b';
+    }
+    get _bgColor() {
+      if (this._serverConfig && typeof this._serverConfig.bg_color === 'string') return this._serverConfig.bg_color;
+      return this.getAttribute('bg-color') || '';
+    }
+    get _textColor() {
+      if (this._serverConfig && typeof this._serverConfig.text_color === 'string') return this._serverConfig.text_color;
+      return this.getAttribute('text-color') || '';
+    }
     get _mutedColor() { return this.getAttribute('muted-color') || ''; }
     get _radius() { return this.getAttribute('radius') || '20px'; }
     get _showBranding() {
+      if (this._serverConfig && typeof this._serverConfig.show_branding === 'boolean') return this._serverConfig.show_branding;
       const v = (this.getAttribute('show-branding') ?? 'true').toString().trim().toLowerCase();
       return !['false', '0', 'no', 'off'].includes(v);
     }
     get _allowHtml() {
+      if (this._serverConfig && typeof this._serverConfig.allow_html === 'boolean') return this._serverConfig.allow_html;
       const v = (this.getAttribute('allow-html') ?? 'false').toString().trim().toLowerCase();
       return ['true', '1', 'yes', 'on'].includes(v);
     }
@@ -208,11 +226,27 @@
       console.error('[LayoutAura] Missing client-id attribute on <la-inbox>. Add client-id="YOUR_CLIENT_ID" to connect live notifications.');
     }
 
+    async fetchServerConfig() {
+      if (!this._clientId || this._preview || this._ignoreServerConfig) return;
+      try {
+        const res = await fetch(`${this._apiBase}/inbox/config?client_id=${encodeURIComponent(this._clientId)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ok && data.configured && data.config) {
+          this._serverConfig = data.config;
+          this.render();
+        }
+      } catch (_) {}
+    }
+
     connectedCallback() {
       this._warnUnconfigured();
       this.render();
       if (this._clientId) {
         this.setupBroadcast();
+        this.fetchServerConfig();
         this.sync();
         this.connectStream();
       }
