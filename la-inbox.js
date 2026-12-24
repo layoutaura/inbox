@@ -1,9 +1,10 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.4.4
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.5.0
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
- * UX: scroll preservation, optimistic rollback, BroadcastChannel cross-tab sync,
+ * UX: cursor pagination & infinite scroll (IntersectionObserver + Load more fallback),
+ * scroll preservation, optimistic rollback, BroadcastChannel cross-tab sync,
  * seen-vs-read badge clearing, floating toast, keyboard nav (Esc), and mobile-responsive layout.
  */
 (function () {
@@ -116,6 +117,10 @@
       this._items = [];
       this._unread = 0;
       this._unseen = 0;
+      this._nextCursor = null;
+      this._hasMore = false;
+      this._loadingMore = false;
+      this._io = null;
       this._tab = 'all';
       this._open = false;
       this._es = null;
@@ -137,6 +142,9 @@
       if (!this.isConnected || oldVal === newVal) return;
       if (['client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'api-base'].includes(name)) {
         this._lastSignalId = 0;
+        this._nextCursor = null;
+        this._hasMore = false;
+        this._loadingMore = false;
         if (!this._clientId) {
           this._items = [];
           this._unread = 0;
@@ -150,6 +158,10 @@
           this.sync();
         }
       } else if (name === 'feed-url' && this._clientId) {
+        this._nextCursor = null;
+        this._hasMore = false;
+        this._loadingMore = false;
+        this._items = [];
         this.sync();
       }
       this.render();
@@ -309,11 +321,26 @@
 
     disconnectedCallback() {
       if (this._es) { this._es.close(); this._es = null; }
+      if (this._io) { try { this._io.disconnect(); } catch (_) {} this._io = null; }
       if (this._bc) { try { this._bc.close(); } catch (_) {} this._bc = null; }
       clearTimeout(this._toastTimer);
       document.removeEventListener('visibilitychange', this._onVis);
       if (this._onKey) document.removeEventListener('keydown', this._onKey);
       if (this._outsideClick) document.removeEventListener('click', this._outsideClick);
+    }
+
+    _mergeUniqueItems(head, tail) {
+      const seen = new Set();
+      const merged = [];
+      for (const item of head.concat(tail)) {
+        const key = item && item.id != null ? String(item.id) : null;
+        if (key !== null) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        merged.push(item);
+      }
+      return merged;
     }
 
     async sync(notificationId) {
@@ -334,14 +361,30 @@
         if (!res.ok) return;
         const data = await res.json();
         const prevUnread = this._unread;
+        const hadOlderPages = this._items.length > 0 && this._nextCursor !== null;
         if (Array.isArray(data.items)) {
-          this._items = data.items;
+          this._items = hadOlderPages
+            ? this._mergeUniqueItems(data.items, this._items)
+            : data.items;
           this._unread = typeof data.unread === 'number'
             ? data.unread
-            : data.items.filter((i) => !i.read).length;
+            : this._items.filter((i) => !i.read).length;
+          if (!hadOlderPages && !notificationId) {
+            this._nextCursor = data.next_cursor != null && data.next_cursor !== '' ? String(data.next_cursor) : null;
+            this._hasMore = Boolean(data.has_more && this._nextCursor);
+          } else if (this._nextCursor === null && data.has_more && data.next_cursor != null && data.next_cursor !== '') {
+            this._nextCursor = String(data.next_cursor);
+            this._hasMore = true;
+          }
         } else if (Array.isArray(data)) {
-          this._items = data;
-          this._unread = data.filter((i) => !i.read).length;
+          this._items = hadOlderPages
+            ? this._mergeUniqueItems(data, this._items)
+            : data;
+          this._unread = this._items.filter((i) => !i.read).length;
+          if (!hadOlderPages) {
+            this._nextCursor = null;
+            this._hasMore = false;
+          }
         }
         this._unseen = this._open ? 0 : this._unread;
         if (notificationId && this._unread > prevUnread) {
@@ -351,6 +394,46 @@
         try { localStorage.setItem(this._storageKey, new Date().toISOString()); } catch (_) {}
         this.render();
       } catch (_) {}
+    }
+
+    async loadMore() {
+      if (!this._clientId || !this._feedUrl || !this._hasMore || this._loadingMore || !this._nextCursor) return;
+      this._loadingMore = true;
+      this.render();
+      try {
+        const sep = this._feedUrl.includes('?') ? '&' : '?';
+        const params = new URLSearchParams();
+        if (this._userId) params.set('user_id', this._userId);
+        if (this._platform) params.set('platform', this._platform);
+        params.set('cursor', this._nextCursor);
+        const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`, {
+          headers: { ...this._feedHeaders },
+          credentials: this._credentials,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const incoming = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
+        this._items = this._mergeUniqueItems(this._items, incoming);
+        if (typeof data.unread === 'number') {
+          this._unread = data.unread;
+        } else {
+          this._unread = this._items.filter((i) => !i.read).length;
+        }
+        this._unseen = this._open ? 0 : this._unread;
+        const nextCur = data.next_cursor != null && data.next_cursor !== '' ? String(data.next_cursor) : null;
+        this._nextCursor = nextCur;
+        this._hasMore = Boolean(data.has_more && nextCur && incoming.length > 0);
+        this.dispatchEvent(new CustomEvent('la:load-more', {
+          detail: { count: incoming.length, has_more: this._hasMore, next_cursor: this._nextCursor },
+          bubbles: true,
+          composed: true,
+        }));
+      } catch (_) {
+        // Keep existing items & scroll position intact on error
+      } finally {
+        this._loadingMore = false;
+        this.render();
+      }
     }
 
     connectStream() {
@@ -499,7 +582,8 @@
     }
 
     render() {
-      // Preserve scroll position so live pings never jump the list
+      if (this._io) { try { this._io.disconnect(); } catch (_) {} this._io = null; }
+      // Preserve scroll position so live pings & Load more never jump the list
       const prevList = this.shadowRoot.querySelector('.la-list');
       const prevScroll = prevList ? prevList.scrollTop : 0;
 
@@ -508,6 +592,12 @@
       const filtered = this._tab === 'unread' ? this._items.filter((i) => !i.read) : this._items;
       const isUnconfigured = !this._clientId && !this._preview;
       if (isUnconfigured) this._warnUnconfigured();
+      const loadMoreHtml = (!isUnconfigured && filtered.length && (this._hasMore || this._loadingMore))
+        ? `<div class="la-load-more-wrap">
+             <button type="button" class="la-load-more" ${this._loadingMore ? 'disabled' : ''}>${this._loadingMore ? 'Loading older notifications…' : 'Load more'}</button>
+           </div>
+           <div class="la-sentinel" aria-hidden="true"></div>`
+        : '';
       const listHtml = isUnconfigured
         ? (this._isDevEnv()
             ? `<div class="la-unconfigured">
@@ -517,7 +607,7 @@
                </div>`
             : `<div class="la-empty">Notifications unavailable.</div>`)
         : filtered.length
-          ? filtered.map((it) => this._renderCard(it)).join('')
+          ? filtered.map((it) => this._renderCard(it)).join('') + loadMoreHtml
           : `<div class="la-empty">No ${this._tab === 'unread' ? 'unread ' : ''}notifications yet.</div>`;
 
       const bgVal = this._bgColor || (dark ? '#09090b' : '#ffffff');
@@ -704,6 +794,15 @@
           }
           .la-act:hover { background: var(--surface); transform: translateY(-0.5px); }
           .la-empty { padding: 40px 20px; text-align: center; font-size: 12.5px; color: var(--muted); opacity: var(--muted-op); }
+          .la-load-more-wrap { padding: 10px 16px; text-align: center; border-top: 1px solid var(--border); }
+          .la-load-more {
+            width: 100%; border: 1px solid var(--border); background: var(--surface); color: var(--fg);
+            border-radius: 10px; padding: 8px 14px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+            transition: background 0.15s ease, opacity 0.15s ease;
+          }
+          .la-load-more:hover:not(:disabled) { background: var(--surface-hover); }
+          .la-load-more:disabled { opacity: 0.6; cursor: wait; }
+          .la-sentinel { width: 100%; height: 1px; }
           .la-unconfigured { padding: 30px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
           .la-unconfigured-badge {
             display: inline-flex; align-items: center; gap: 6px;
@@ -772,6 +871,22 @@
 
       const nextList = this.shadowRoot.querySelector('.la-list');
       if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll;
+
+      const loadMoreBtn = this.shadowRoot.querySelector('.la-load-more');
+      if (loadMoreBtn) loadMoreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.loadMore();
+      });
+
+      const sentinel = this.shadowRoot.querySelector('.la-sentinel');
+      if (sentinel && this._hasMore && !this._loadingMore && (isPage || this._open) && typeof IntersectionObserver !== 'undefined') {
+        this._io = new IntersectionObserver((entries) => {
+          if (entries.some((ent) => ent.isIntersecting)) {
+            this.loadMore();
+          }
+        }, { root: isPage ? null : nextList, rootMargin: '120px' });
+        this._io.observe(sentinel);
+      }
 
       const bell = this.shadowRoot.querySelector('.la-bell');
       if (bell) bell.addEventListener('click', (e) => {
