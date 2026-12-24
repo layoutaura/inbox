@@ -1,5 +1,5 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.5.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.5.1
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
@@ -195,39 +195,57 @@
     get _seeMoreLabel() { return this.getAttribute('see-more-label') || 'See more →'; }
     get _credentials() { return this.getAttribute('credentials') || 'same-origin'; }
     get _ignoreServerConfig() { return (this.getAttribute('ignore-server-config') || 'false').toLowerCase() === 'true'; }
+    // Precedence: explicit inline HTML attribute > server config (/api/inbox/config) > default
     get _theme() {
+      if (this.hasAttribute('theme') && (this.getAttribute('theme') || '').trim() !== '') {
+        return this.getAttribute('theme').trim().toLowerCase();
+      }
       if (this._serverConfig && this._serverConfig.theme) return String(this._serverConfig.theme).toLowerCase();
-      return (this.getAttribute('theme') || 'light').toLowerCase();
+      return 'light';
     }
     get _accent() {
+      const attr = this.getAttribute('accent');
+      if (attr !== null && attr.trim() !== '') return attr.trim();
       if (this._serverConfig && this._serverConfig.accent) return String(this._serverConfig.accent);
-      return this.getAttribute('accent') || '#09090b';
+      return '#09090b';
     }
     get _bgColor() {
+      const attr = this.getAttribute('bg-color');
+      if (attr !== null && attr.trim() !== '') return attr.trim();
       if (this._serverConfig && typeof this._serverConfig.bg_color === 'string') return this._serverConfig.bg_color;
-      return this.getAttribute('bg-color') || '';
+      return '';
     }
     get _textColor() {
+      const attr = this.getAttribute('text-color');
+      if (attr !== null && attr.trim() !== '') return attr.trim();
       if (this._serverConfig && typeof this._serverConfig.text_color === 'string') return this._serverConfig.text_color;
-      return this.getAttribute('text-color') || '';
+      return '';
     }
     get _mutedColor() { return this.getAttribute('muted-color') || ''; }
     get _radius() { return this.getAttribute('radius') || '20px'; }
     get _showBranding() {
+      if (this.hasAttribute('show-branding')) {
+        const v = (this.getAttribute('show-branding') ?? 'true').toString().trim().toLowerCase();
+        return !['false', '0', 'no', 'off'].includes(v);
+      }
       if (this._serverConfig && typeof this._serverConfig.show_branding === 'boolean') return this._serverConfig.show_branding;
-      const v = (this.getAttribute('show-branding') ?? 'true').toString().trim().toLowerCase();
-      return !['false', '0', 'no', 'off'].includes(v);
+      return true;
     }
     get _allowHtml() {
+      if (this.hasAttribute('allow-html')) {
+        const v = (this.getAttribute('allow-html') ?? 'false').toString().trim().toLowerCase();
+        return ['true', '1', 'yes', 'on'].includes(v);
+      }
       if (this._serverConfig && typeof this._serverConfig.allow_html === 'boolean') return this._serverConfig.allow_html;
-      const v = (this.getAttribute('allow-html') ?? 'false').toString().trim().toLowerCase();
-      return ['true', '1', 'yes', 'on'].includes(v);
+      return false;
     }
     get _bellIcon() {
+      const attr = this.getAttribute('bell-icon');
+      if (attr !== null && attr.trim() !== '') return attr.trim();
       if (this._serverConfig && typeof this._serverConfig.bell_icon === 'string' && this._serverConfig.bell_icon.trim() !== '') {
         return this._serverConfig.bell_icon.trim();
       }
-      return (this.getAttribute('bell-icon') || '').trim();
+      return '';
     }
     get _title() { return this.getAttribute('title') || 'Notifications'; }
     get _apiBase() { return (this.getAttribute('api-base') || 'https://layoutaura.com/api').replace(/\/+$/, ''); }
