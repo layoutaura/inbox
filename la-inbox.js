@@ -1,8 +1,9 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.8.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.9.0
  * Zero dependencies • Shadow DOM • LayoutAura Managed 7-Day Storage + SSE Relay
  * Auto-uses LayoutAura DB (/api/inbox/feed & /api/inbox/state) out of the box!
  * Supports full custom sandboxed HTML card layouts (type: "html") with DOM allowlist sanitizer.
+ * Phase 2: Async inline action buttons (el.onAction, la:action, action_url) & grouped digest cards (type: "group").
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
  * Phase 1 UX: cursor pagination & infinite scroll, archive/snooze/delete/mark-unread,
@@ -192,6 +193,9 @@
       this._open = false;
       this._kbIndex = -1;
       this._snoozeMenuId = null;
+      this._actionStates = {};
+      this._expandedGroups = new Set();
+      this._onAction = null;
       this._liveAnnouncement = '';
       this._es = null;
       this._lastSignalId = 0;
@@ -240,6 +244,10 @@
     set renderItem(fn) {
       this._renderItem = typeof fn === 'function' ? fn : null;
       this.render();
+    }
+
+    set onAction(fn) {
+      this._onAction = typeof fn === 'function' ? fn : null;
     }
 
     set feedHeaders(hdrs) {
@@ -914,6 +922,75 @@
         </div>`;
     }
 
+    async _runCardAction(item, actionObj, actionIdx) {
+      const key = `${item.id}_${actionIdx}`;
+      const label = actionObj.label || 'Open';
+      const doneLabel = actionObj.done_label || `${label} ✓`;
+      const actionName = actionObj.action || '';
+      const payload = actionObj.payload || {};
+      const actionUrl = (actionObj.action_url || '').trim();
+
+      this.dispatchEvent(new CustomEvent('la:action', {
+        detail: { id: item.id, action: actionName || label, payload, item },
+        bubbles: true,
+        composed: true,
+      }));
+
+      // If neither onAction nor action_url is set, fallback to normal url click behavior
+      if (!this._onAction && !actionUrl) {
+        this.markRead(item.id);
+        if (actionObj.url) {
+          this.dispatchEvent(new CustomEvent('la:click', { detail: { id: item.id, url: actionObj.url }, bubbles: true, composed: true }));
+          try { window.parent?.postMessage({ type: 'la:click', id: item.id, url: actionObj.url }, '*'); } catch (_) {}
+        }
+        return;
+      }
+
+      this._actionStates[key] = { status: 'loading', label: 'Working…' };
+      this.render();
+      try {
+        if (this._onAction) {
+          const out = await this._onAction(actionName || label, payload, item);
+          if (out === false) throw new Error('Action rejected');
+          const customDone = out && typeof out === 'object' && out.label ? out.label : doneLabel;
+          this._actionStates[key] = { status: 'done', label: customDone };
+        } else if (actionUrl) {
+          if (!/^https?:\/\//i.test(actionUrl) && !actionUrl.startsWith('/')) {
+            throw new Error('Invalid action_url');
+          }
+          const method = String(actionObj.method || 'POST').toUpperCase();
+          const res = await fetch(actionUrl, {
+            method,
+            headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+            credentials: this._credentials,
+            ...(method !== 'GET' && method !== 'HEAD' ? { body: JSON.stringify(actionObj.body || { id: item.id, user_id: this._userId, ...payload }) } : {}),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          this._actionStates[key] = { status: 'done', label: doneLabel };
+        }
+        this.markRead(item.id);
+        this._announce(this._actionStates[key].label);
+      } catch (_) {
+        this._actionStates[key] = { status: 'error', label: 'Retry' };
+        this._announce('Action failed — click Retry');
+      }
+      this.render();
+    }
+
+    _renderActions(item) {
+      const actions = Array.isArray(item.actions) ? item.actions : [];
+      if (!actions.length) return '';
+      return `<div class="la-actions">${actions.map((a, ai) => {
+        const key = `${item.id}_${ai}`;
+        const st = this._actionStates[key];
+        const styleCls = a.style === 'primary' ? 'primary' : a.style === 'danger' ? 'danger' : '';
+        const stCls = st ? st.status : '';
+        const text = st ? st.label : (a.label || 'Open');
+        const disabled = st && (st.status === 'loading' || st.status === 'done') ? 'disabled' : '';
+        return `<button type="button" class="la-act ${styleCls} ${stCls}" data-act-idx="${ai}" data-url="${esc(a.url || '')}" data-action="${esc(a.action || a.label || '')}" ${disabled}>${st && st.status === 'loading' ? '<span class="la-spin"></span>' : ''}${esc(text)}</button>`;
+      }).join('')}</div>`;
+    }
+
     _renderCard(item, idx = -1) {
       const isKb = idx >= 0 && idx === this._kbIndex;
       const cls = `la-card ${item.read ? '' : 'unread'} ${item.pinned ? 'pinned' : ''} ${isKb ? 'kb-focus' : ''}`;
@@ -931,11 +1008,46 @@
         : '';
       const badge = item.badge || (type === 'order' ? 'Order' : '');
       const pinHtml = item.pinned ? `<span class="la-pin">📌 Pinned</span>` : '';
-      const actions = Array.isArray(item.actions) ? item.actions : [];
-      const actionsHtml = actions.length
-        ? `<div class="la-actions">${actions.map((a) => `<button type="button" class="la-act" data-url="${esc(a.url || '')}" data-action="${esc(a.label || '')}">${esc(a.label || 'Open')}</button>`).join('')}</div>`
-        : '';
+      const actionsHtml = this._renderActions(item);
       const quickHtml = this._renderQuickActions(item);
+
+      if (type === 'group' || type === 'digest') {
+        const actors = Array.isArray(item.actors) ? item.actors : [];
+        const total = Number(item.count || actors.length || 0);
+        const stack = actors.slice(0, 3).map((ac) =>
+          ac.avatar
+            ? `<img class="la-stack-av" src="${esc(ac.avatar)}" alt="${esc(ac.name || '')}" />`
+            : `<span class="la-stack-av fallback">${esc((ac.name || 'U').slice(0, 1).toUpperCase())}</span>`
+        ).join('');
+        const extra = total > 3 ? `<span class="la-stack-more">+${total - 3}</span>` : '';
+        const names = actors.slice(0, 2).map((ac) => `<strong>${esc(ac.name || 'Someone')}</strong>`).join(', ');
+        const others = Math.max(0, total - Math.min(2, actors.length));
+        const summary = names
+          ? `${names}${others > 0 ? ` and <strong>${others} others</strong>` : ''} ${this._fmtBody(item.body || 'interacted with your post')}`
+          : this._fmtBody(item.body || item.title || `${total} updates`);
+        const expanded = this._expandedGroups.has(String(item.id));
+        const groupList = Array.isArray(item.group_items) && item.group_items.length
+          ? item.group_items.map((g) => `<div class="la-group-row">${esc(typeof g === 'string' ? g : (g.title || g.body || g.name || ''))}</div>`).join('')
+          : actors.map((ac) => `<div class="la-group-row">• ${esc(ac.name || 'Someone')}</div>`).join('');
+        return `
+          <div class="${cls} la-group" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
+            <div class="la-row">
+              <div class="la-avatar-stack">${stack}${extra}</div>
+              <div class="la-body">
+                <div class="la-head">
+                  <div class="la-text">${summary}</div>
+                  ${pinHtml}
+                </div>
+                <div class="la-meta">${esc(timeAgo(item.created_at))} ${actors.length || (item.group_items && item.group_items.length) ? `<button type="button" class="la-group-toggle" data-group-id="${esc(item.id)}">${expanded ? 'Hide details ▲' : 'Show details ▼'}</button>` : ''}</div>
+                ${expanded ? `<div class="la-group-list">${groupList}</div>` : ''}
+                ${actionsHtml}
+              </div>
+              ${thumbHtml}
+              ${!item.read ? '<span class="la-dot"></span>' : ''}
+            </div>
+            ${quickHtml}
+          </div>`;
+      }
 
       if (type === 'html' || type === 'custom') {
         const rawCard = item.html || item.body || '';
@@ -1284,7 +1396,23 @@
             border-radius: 9px; padding: 5px 11px; font-size: 11px; font-weight: 600;
             cursor: pointer; transition: background 0.14s, transform 0.12s;
           }
-          .la-act:hover { background: var(--surface); transform: translateY(-0.5px); }
+          .la-act:hover:not(:disabled) { background: var(--surface); transform: translateY(-0.5px); }
+          .la-act.primary { background: var(--accent); color: #fff; border-color: transparent; }
+          .la-act.danger { color: #dc2626; border-color: rgba(220,38,38,0.35); background: rgba(220,38,38,0.06); }
+          .la-act.done { background: rgba(16,185,129,0.12); color: #059669; border-color: rgba(16,185,129,0.35); cursor: default; }
+          .la-act.error { background: rgba(220,38,38,0.1); color: #dc2626; border-color: rgba(220,38,38,0.4); }
+          .la-act:disabled { opacity: 0.78; cursor: wait; }
+          .la-spin { display: inline-block; width: 10px; height: 10px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 999px; margin-right: 5px; vertical-align: -1px; animation: laSpin 0.6s linear infinite; }
+          @keyframes laSpin { to { transform: rotate(360deg); } }
+          .la-avatar-stack { display: flex; align-items: center; flex-shrink: 0; padding-right: 4px; }
+          .la-stack-av { width: 26px; height: 26px; border-radius: 999px; object-fit: cover; border: 2px solid var(--bg); margin-left: -9px; background: var(--surface); }
+          .la-stack-av:first-child { margin-left: 0; }
+          .la-stack-av.fallback { display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 800; color: var(--fg); }
+          .la-stack-more { margin-left: -7px; padding: 0 5px; height: 22px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 9px; font-weight: 800; display: inline-flex; align-items: center; border: 2px solid var(--bg); }
+          .la-group-toggle { border: 0; background: transparent; color: var(--fg); opacity: 0.78; font-size: 10px; font-weight: 700; cursor: pointer; margin-left: 6px; padding: 0; }
+          .la-group-toggle:hover { opacity: 1; text-decoration: underline; }
+          .la-group-list { margin-top: 6px; padding: 6px 8px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border); font-size: 11px; color: var(--fg); display: flex; flex-direction: column; gap: 3px; }
+          .la-group-row { line-height: 1.35; }
           .la-empty { padding: 40px 20px; text-align: center; font-size: 12.5px; color: var(--muted); opacity: var(--muted-op); }
           .la-load-more-wrap { padding: 10px 16px; text-align: center; border-top: 1px solid var(--border); }
           .la-load-more {
@@ -1432,11 +1560,31 @@
         });
       });
 
+      this.shadowRoot.querySelectorAll('.la-group-toggle').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const gid = String(btn.dataset.groupId || '');
+          if (this._expandedGroups.has(gid)) this._expandedGroups.delete(gid);
+          else this._expandedGroups.add(gid);
+          this.render();
+        });
+      });
+
       this.shadowRoot.querySelectorAll('.la-card').forEach((card) => {
         card.addEventListener('click', (e) => {
-          if (e.target.closest('.la-quick') || e.target.closest('.la-snooze-menu')) return;
+          if (e.target.closest('.la-quick') || e.target.closest('.la-snooze-menu') || e.target.closest('.la-group-toggle')) return;
           const id = card.dataset.id;
+          const item = this._items.find((it) => String(it.id) === String(id));
           const actBtn = e.target.closest('.la-act');
+          if (actBtn && item) {
+            e.stopPropagation();
+            const ai = Number(actBtn.dataset.actIdx || 0);
+            const actionObj = Array.isArray(item.actions) ? item.actions[ai] : null;
+            if (actionObj) {
+              this._runCardAction(item, actionObj, ai);
+              return;
+            }
+          }
           const url = actBtn ? actBtn.dataset.url : card.dataset.url;
           this.markRead(id);
           if (url) {
