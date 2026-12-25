@@ -66,7 +66,7 @@
       'B', 'STRONG', 'I', 'EM', 'U', 'S', 'BR', 'CODE', 'PRE',
       'UL', 'OL', 'LI', 'IMG', 'A', 'BUTTON', 'SVG', 'PATH', 'CIRCLE', 'RECT', 'LINE', 'POLYLINE', 'POLYGON', 'G',
     ]);
-    const safeUrl = (v) => /^https?:\/\//i.test(v) || v.startsWith('/') || v.startsWith('#') || v.startsWith('data:image/');
+    const safeUrl = (v) => /^https?:\/\//i.test(v) || v.startsWith('/') || v.startsWith('#') || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(v);
     const safeStyle = (css) => {
       return String(css || '')
         .split(';')
@@ -141,7 +141,7 @@
               child.removeAttribute(attr.name);
             } else if (tag === 'IMG' && name === 'src') {
               const v = (attr.value || '').trim();
-              if (!/^https?:\/\//i.test(v) && !v.startsWith('/') && !v.startsWith('data:image/')) {
+              if (!/^https?:\/\//i.test(v) && !v.startsWith('/') && !/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(v)) {
                 child.removeAttribute(attr.name);
               }
             }
