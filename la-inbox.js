@@ -1,11 +1,11 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.5.1
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.6.0
  * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
- * UX: cursor pagination & infinite scroll (IntersectionObserver + Load more fallback),
- * scroll preservation, optimistic rollback, BroadcastChannel cross-tab sync,
- * seen-vs-read badge clearing, floating toast, keyboard nav (Esc), and mobile-responsive layout.
+ * Phase 1 UX: cursor pagination & infinite scroll, archive/snooze/delete/mark-unread,
+ * custom tabs & category filters, pinned announcements, customizable empty states,
+ * full keyboard shortcuts (j/k/Enter/e/Shift+A/Esc), focus trap & ARIA accessibility.
  */
 (function () {
   if (customElements.get('la-inbox')) return;
@@ -105,9 +105,11 @@
   class LayoutAuraInbox extends HTMLElement {
     static get observedAttributes() {
       return [
-        'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url', 'mark-read-url',
-        'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent', 'bg-color',
-        'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html', 'bell-icon', 'title', 'api-base', 'preview', 'ignore-server-config',
+        'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url',
+        'mark-read-url', 'mark-unread-url', 'archive-url', 'delete-url', 'snooze-url',
+        'tabs', 'empty-states', 'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent',
+        'bg-color', 'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html',
+        'bell-icon', 'title', 'api-base', 'preview', 'ignore-server-config',
       ];
     }
 
@@ -123,6 +125,9 @@
       this._io = null;
       this._tab = 'all';
       this._open = false;
+      this._kbIndex = -1;
+      this._snoozeMenuId = null;
+      this._liveAnnouncement = '';
       this._es = null;
       this._lastSignalId = 0;
       this._renderItem = null;
@@ -191,6 +196,45 @@
     get _platform() { return (this.getAttribute('platform') || 'web').toLowerCase(); }
     get _feedUrl() { return this.getAttribute('feed-url') || ''; }
     get _markReadUrl() { return this.getAttribute('mark-read-url') || ''; }
+    get _markUnreadUrl() { return this.getAttribute('mark-unread-url') || ''; }
+    get _archiveUrl() { return this.getAttribute('archive-url') || ''; }
+    get _deleteUrl() { return this.getAttribute('delete-url') || ''; }
+    get _snoozeUrl() { return this.getAttribute('snooze-url') || ''; }
+    get _tabsConfig() {
+      const raw = (this.getAttribute('tabs') || '').trim();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length) {
+            return parsed.map((t) => ({
+              id: String(t.id || t.label || 'all').toLowerCase(),
+              label: String(t.label || t.id || 'All'),
+              category: t.category ? String(t.category).toLowerCase() : '',
+              archived: Boolean(t.archived),
+              unreadOnly: Boolean(t.unreadOnly || t.id === 'unread'),
+            }));
+          }
+        } catch (_) {}
+      }
+      const list = [
+        { id: 'all', label: 'All', category: '', archived: false, unreadOnly: false },
+        { id: 'unread', label: 'Unread', category: '', archived: false, unreadOnly: true },
+      ];
+      if (this._archiveUrl || this._items.some((i) => i.archived)) {
+        list.push({ id: 'archived', label: 'Archived', category: '', archived: true, unreadOnly: false });
+      }
+      return list;
+    }
+    get _emptyStatesConfig() {
+      const raw = (this.getAttribute('empty-states') || '').trim();
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
     get _inboxUrl() { return this.getAttribute('inbox-url') || ''; }
     get _seeMoreLabel() { return this.getAttribute('see-more-label') || 'See more →'; }
     get _credentials() { return this.getAttribute('credentials') || 'same-origin'; }
@@ -263,8 +307,29 @@
             this._items = this._items.map((it) =>
               msg.id === 'all' || String(it.id) === String(msg.id) ? { ...it, read: true } : it
             );
-            this._unread = this._items.filter((i) => !i.read).length;
-            this._unseen = this._open ? 0 : this._unread;
+            this._recalcCounts();
+            this.render();
+          } else if (msg.type === 'unread') {
+            this._items = this._items.map((it) =>
+              String(it.id) === String(msg.id) ? { ...it, read: false } : it
+            );
+            this._recalcCounts();
+            this.render();
+          } else if (msg.type === 'archive') {
+            this._items = this._items.map((it) =>
+              msg.id === 'all' || String(it.id) === String(msg.id) ? { ...it, archived: true } : it
+            );
+            this._recalcCounts();
+            this.render();
+          } else if (msg.type === 'delete') {
+            this._items = this._items.filter((it) => String(it.id) !== String(msg.id));
+            this._recalcCounts();
+            this.render();
+          } else if (msg.type === 'snooze') {
+            this._items = this._items.map((it) =>
+              String(it.id) === String(msg.id) ? { ...it, snoozed_until: msg.until || null } : it
+            );
+            this._recalcCounts();
             this.render();
           } else if (msg.type === 'seen') {
             this._unseen = 0;
@@ -311,6 +376,62 @@
       } catch (_) {}
     }
 
+    _isSnoozed(item) {
+      if (!item || !item.snoozed_until) return false;
+      const t = new Date(item.snoozed_until).getTime();
+      return Number.isFinite(t) && t > Date.now();
+    }
+
+    _recalcCounts() {
+      this._unread = this._items.filter((i) => !i.read && !i.archived && !this._isSnoozed(i)).length;
+      this._unseen = this._open ? 0 : this._unread;
+    }
+
+    _filterForTab(tabObj) {
+      const t = tabObj || this._tabsConfig.find((x) => x.id === this._tab) || this._tabsConfig[0];
+      let rows = this._items.filter((it) => {
+        if (this._isSnoozed(it)) return false;
+        if (t.archived) return Boolean(it.archived);
+        if (it.archived) return false;
+        if (t.unreadOnly && it.read) return false;
+        if (t.category && String(it.category || it.type || '').toLowerCase() !== t.category) return false;
+        return true;
+      });
+      // Pinned announcements stick to the top while preserving relative order
+      rows.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+      return rows;
+    }
+
+    _announce(text) {
+      this._liveAnnouncement = text;
+      const live = this.shadowRoot && this.shadowRoot.querySelector('.la-sr-live');
+      if (live) live.textContent = text;
+    }
+
+    _getActiveCard() {
+      const list = this._filterForTab();
+      if (this._kbIndex < 0 || this._kbIndex >= list.length) return null;
+      return list[this._kbIndex];
+    }
+
+    _trapFocus(e) {
+      if (e.key !== 'Tab' || this._mode !== 'popover' || !this._open) return;
+      const panel = this.shadowRoot.querySelector('.la-panel');
+      if (!panel) return;
+      const focusables = Array.from(panel.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'));
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = this.shadowRoot.activeElement;
+      if (e.shiftKey && (active === first || !panel.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !panel.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
     connectedCallback() {
       this._warnUnconfigured();
       this.render();
@@ -322,15 +443,73 @@
       }
       document.addEventListener('visibilitychange', this._onVis);
       this._outsideClick = (e) => {
+        if (this._snoozeMenuId && !this.contains(e.target)) {
+          this._snoozeMenuId = null;
+          this.render();
+        }
         if (this._mode === 'popover' && this._open && !this._preview && !this.contains(e.target)) {
           this._open = false;
+          this._kbIndex = -1;
           this.render();
         }
       };
       this._onKey = (e) => {
-        if (e.key === 'Escape' && this._mode === 'popover' && this._open) {
-          this._open = false;
+        const isPage = this._mode === 'page';
+        if (!isPage && !this._open) return;
+        // Ignore shortcuts when typing inside inputs
+        const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+
+        if (e.key === 'Tab') {
+          this._trapFocus(e);
+          return;
+        }
+        if (e.key === 'Escape') {
+          if (this._snoozeMenuId) {
+            this._snoozeMenuId = null;
+            this.render();
+          } else if (!isPage && this._open) {
+            this._open = false;
+            this._kbIndex = -1;
+            this.render();
+            const bell = this.shadowRoot.querySelector('.la-bell');
+            if (bell) bell.focus();
+          }
+          return;
+        }
+        const filtered = this._filterForTab();
+        if ((e.key === 'j' || e.key === 'ArrowDown') && filtered.length) {
+          e.preventDefault();
+          this._kbIndex = Math.min(filtered.length - 1, this._kbIndex + 1);
           this.render();
+          const active = this.shadowRoot.querySelector('.la-card.kb-focus');
+          if (active && typeof active.scrollIntoView === 'function') active.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if ((e.key === 'k' || e.key === 'ArrowUp') && filtered.length) {
+          e.preventDefault();
+          this._kbIndex = Math.max(0, this._kbIndex <= 0 ? 0 : this._kbIndex - 1);
+          this.render();
+          const active = this.shadowRoot.querySelector('.la-card.kb-focus');
+          if (active && typeof active.scrollIntoView === 'function') active.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (e.key === 'Enter' && this._kbIndex >= 0 && filtered[this._kbIndex]) {
+          const item = filtered[this._kbIndex];
+          this.markRead(item.id);
+          if (item.url) {
+            this.dispatchEvent(new CustomEvent('la:click', { detail: { id: item.id, url: item.url }, bubbles: true, composed: true }));
+          }
+          return;
+        }
+        if (e.key === 'e' && this._kbIndex >= 0 && filtered[this._kbIndex]) {
+          e.preventDefault();
+          this.archiveItem(filtered[this._kbIndex].id);
+          return;
+        }
+        if (e.shiftKey && (e.key === 'A' || e.key === 'a')) {
+          e.preventDefault();
+          this.markRead('all');
         }
       };
       document.addEventListener('keydown', this._onKey);
@@ -370,6 +549,9 @@
         const params = new URLSearchParams();
         if (this._userId) params.set('user_id', this._userId);
         if (this._platform) params.set('platform', this._platform);
+        const activeTab = this._tabsConfig.find((t) => t.id === this._tab);
+        if (activeTab && activeTab.id) params.set('tab', activeTab.id);
+        if (activeTab && activeTab.category) params.set('category', activeTab.category);
         if (notificationId) params.set('notification_id', notificationId);
         if (lastSync) params.set('since', lastSync);
         const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`, {
@@ -520,8 +702,135 @@
         });
         if (!res.ok) throw new Error('mark-read failed');
         if (this._bc) this._bc.postMessage({ type: 'read', id });
+        this._announce(id === 'all' ? 'All notifications marked as read' : 'Marked as read');
       } catch (_) {
         // Rollback UI cleanly on failure
+        this._items = prevItems;
+        this._unread = prevUnread;
+        this._unseen = this._open ? 0 : this._unread;
+        this.render();
+      }
+    }
+
+    async markUnread(id) {
+      const prevItems = this._items;
+      const prevUnread = this._unread;
+      this._items = this._items.map((it) => String(it.id) === String(id) ? { ...it, read: false } : it);
+      this._recalcCounts();
+      this.render();
+      this.dispatchEvent(new CustomEvent('la:unread', { detail: { id }, bubbles: true, composed: true }));
+      if (!this._markUnreadUrl) {
+        if (this._bc) this._bc.postMessage({ type: 'unread', id });
+        this._announce('Marked as unread');
+        return;
+      }
+      try {
+        const res = await fetch(this._markUnreadUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: this._credentials,
+          body: JSON.stringify({ id, user_id: this._userId }),
+        });
+        if (!res.ok) throw new Error('mark-unread failed');
+        if (this._bc) this._bc.postMessage({ type: 'unread', id });
+        this._announce('Marked as unread');
+      } catch (_) {
+        this._items = prevItems;
+        this._unread = prevUnread;
+        this._unseen = this._open ? 0 : this._unread;
+        this.render();
+      }
+    }
+
+    async archiveItem(id) {
+      const prevItems = this._items;
+      const prevUnread = this._unread;
+      this._snoozeMenuId = null;
+      this._items = this._items.map((it) =>
+        id === 'all' || String(it.id) === String(id) ? { ...it, archived: true } : it
+      );
+      this._recalcCounts();
+      this.render();
+      this.dispatchEvent(new CustomEvent('la:archive', { detail: { id }, bubbles: true, composed: true }));
+      if (!this._archiveUrl) {
+        if (this._bc) this._bc.postMessage({ type: 'archive', id });
+        this._announce(id === 'all' ? 'All notifications archived' : 'Notification archived');
+        return;
+      }
+      try {
+        const res = await fetch(this._archiveUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: this._credentials,
+          body: JSON.stringify({ id, user_id: this._userId }),
+        });
+        if (!res.ok) throw new Error('archive failed');
+        if (this._bc) this._bc.postMessage({ type: 'archive', id });
+        this._announce(id === 'all' ? 'All notifications archived' : 'Notification archived');
+      } catch (_) {
+        this._items = prevItems;
+        this._unread = prevUnread;
+        this._unseen = this._open ? 0 : this._unread;
+        this.render();
+      }
+    }
+
+    async deleteItem(id) {
+      const prevItems = this._items;
+      const prevUnread = this._unread;
+      this._snoozeMenuId = null;
+      this._items = this._items.filter((it) => String(it.id) !== String(id));
+      this._recalcCounts();
+      this.render();
+      this.dispatchEvent(new CustomEvent('la:delete', { detail: { id }, bubbles: true, composed: true }));
+      if (!this._deleteUrl) {
+        if (this._bc) this._bc.postMessage({ type: 'delete', id });
+        this._announce('Notification deleted');
+        return;
+      }
+      try {
+        const res = await fetch(this._deleteUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: this._credentials,
+          body: JSON.stringify({ id, user_id: this._userId }),
+        });
+        if (!res.ok) throw new Error('delete failed');
+        if (this._bc) this._bc.postMessage({ type: 'delete', id });
+        this._announce('Notification deleted');
+      } catch (_) {
+        this._items = prevItems;
+        this._unread = prevUnread;
+        this._unseen = this._open ? 0 : this._unread;
+        this.render();
+      }
+    }
+
+    async snoozeItem(id, hours) {
+      const prevItems = this._items;
+      const prevUnread = this._unread;
+      const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      this._snoozeMenuId = null;
+      this._items = this._items.map((it) => String(it.id) === String(id) ? { ...it, snoozed_until: until } : it);
+      this._recalcCounts();
+      this.render();
+      this.dispatchEvent(new CustomEvent('la:snooze', { detail: { id, until, hours }, bubbles: true, composed: true }));
+      if (!this._snoozeUrl) {
+        if (this._bc) this._bc.postMessage({ type: 'snooze', id, until });
+        this._announce(`Notification snoozed for ${hours}h`);
+        return;
+      }
+      try {
+        const res = await fetch(this._snoozeUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: this._credentials,
+          body: JSON.stringify({ id, user_id: this._userId, until, hours }),
+        });
+        if (!res.ok) throw new Error('snooze failed');
+        if (this._bc) this._bc.postMessage({ type: 'snooze', id, until });
+        this._announce(`Notification snoozed for ${hours}h`);
+      } catch (_) {
         this._items = prevItems;
         this._unread = prevUnread;
         this._unseen = this._open ? 0 : this._unread;
@@ -533,9 +842,33 @@
       return this._allowHtml ? sanitizeHtml(val) : esc(val);
     }
 
-    _renderCard(item) {
+    _renderQuickActions(item) {
+      const id = esc(item.id);
+      const isSnoozeOpen = String(this._snoozeMenuId) === String(item.id);
+      const snoozeMenu = isSnoozeOpen
+        ? `<div class="la-snooze-menu" role="menu">
+             <button type="button" class="la-snooze-opt" data-snooze-id="${id}" data-hours="1">1 hour</button>
+             <button type="button" class="la-snooze-opt" data-snooze-id="${id}" data-hours="24">Tomorrow</button>
+             <button type="button" class="la-snooze-opt" data-snooze-id="${id}" data-hours="168">Next week</button>
+           </div>`
+        : '';
+      return `
+        <div class="la-quick" data-stop="1">
+          <button type="button" class="la-qbtn" data-qact="${item.read ? 'unread' : 'read'}" data-id="${id}" title="${item.read ? 'Mark as unread' : 'Mark as read'}" aria-label="${item.read ? 'Mark as unread' : 'Mark as read'}">${item.read ? '●' : '✓'}</button>
+          <div class="la-snooze-wrap">
+            <button type="button" class="la-qbtn" data-qact="snooze-toggle" data-id="${id}" title="Snooze" aria-label="Snooze">⏰</button>
+            ${snoozeMenu}
+          </div>
+          ${!item.archived ? `<button type="button" class="la-qbtn" data-qact="archive" data-id="${id}" title="Archive (e)" aria-label="Archive">📥</button>` : ''}
+          <button type="button" class="la-qbtn danger" data-qact="delete" data-id="${id}" title="Delete" aria-label="Delete">×</button>
+        </div>`;
+    }
+
+    _renderCard(item, idx = -1) {
+      const isKb = idx >= 0 && idx === this._kbIndex;
+      const cls = `la-card ${item.read ? '' : 'unread'} ${item.pinned ? 'pinned' : ''} ${isKb ? 'kb-focus' : ''}`;
       if (this._renderItem) {
-        return `<div class="la-card ${item.read ? '' : 'unread'}" data-id="${esc(item.id)}">${this._renderItem(item)}</div>`;
+        return `<div class="${cls}" data-id="${esc(item.id)}" data-idx="${idx}">${this._renderItem(item)}${this._renderQuickActions(item)}</div>`;
       }
       const type = String(item.type || 'alert').toLowerCase();
       const actor = item.actor || {};
@@ -547,48 +880,59 @@
         ? `<img class="la-thumb" src="${esc(item.thumbnail)}" alt="" />`
         : '';
       const badge = item.badge || (type === 'order' ? 'Order' : '');
+      const pinHtml = item.pinned ? `<span class="la-pin">📌 Pinned</span>` : '';
       const actions = Array.isArray(item.actions) ? item.actions : [];
       const actionsHtml = actions.length
         ? `<div class="la-actions">${actions.map((a) => `<button type="button" class="la-act" data-url="${esc(a.url || '')}" data-action="${esc(a.label || '')}">${esc(a.label || 'Open')}</button>`).join('')}</div>`
         : '';
+      const quickHtml = this._renderQuickActions(item);
 
       if (type === 'like' || type === 'comment' || type === 'follow') {
         return `
-          <div class="la-card ${item.read ? '' : 'unread'}" data-id="${esc(item.id)}" data-url="${esc(item.url || '')}">
+          <div class="${cls}" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
             <div class="la-row">
               ${avatarHtml}
               <div class="la-body">
-                <div class="la-text"><strong>${esc(actor.name || item.title || 'Someone')}</strong> ${this._fmtBody(item.body || (type === 'like' ? 'liked your post' : type === 'follow' ? 'started following you' : 'commented'))}</div>
+                <div class="la-head">
+                  <div class="la-text"><strong>${esc(actor.name || item.title || 'Someone')}</strong> ${this._fmtBody(item.body || (type === 'like' ? 'liked your post' : type === 'follow' ? 'started following you' : 'commented'))}</div>
+                  ${pinHtml}
+                </div>
                 <div class="la-meta">${esc(timeAgo(item.created_at))}</div>
                 ${actionsHtml}
               </div>
               ${thumbHtml}
               ${!item.read ? '<span class="la-dot"></span>' : ''}
             </div>
+            ${quickHtml}
           </div>`;
       }
 
       if (type === 'story' || type === 'media') {
         return `
-          <div class="la-card la-story ${item.read ? '' : 'unread'}" data-id="${esc(item.id)}" data-url="${esc(item.url || '')}">
+          <div class="${cls} la-story" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
             ${item.thumbnail ? `<img class="la-banner" src="${esc(item.thumbnail)}" alt="" />` : ''}
             <div class="la-body">
-              <div class="la-title">${esc(item.title || 'Update')}</div>
+              <div class="la-head">
+                <div class="la-title">${esc(item.title || 'Update')}</div>
+                ${pinHtml}
+              </div>
               ${item.body ? `<div class="la-text">${this._fmtBody(item.body)}</div>` : ''}
               <div class="la-meta">${esc(timeAgo(item.created_at))}</div>
               ${actionsHtml}
             </div>
+            ${quickHtml}
           </div>`;
       }
 
       return `
-        <div class="la-card ${item.read ? '' : 'unread'}" data-id="${esc(item.id)}" data-url="${esc(item.url || '')}">
+        <div class="${cls}" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
           <div class="la-row">
             <div class="la-icon">${type === 'order' ? '📦' : '🔔'}</div>
             <div class="la-body">
               <div class="la-head">
                 <span class="la-title">${esc(item.title || 'Notification')}</span>
                 ${badge ? `<span class="la-pill">${esc(badge)}</span>` : ''}
+                ${pinHtml}
               </div>
               ${item.body ? `<div class="la-text">${this._fmtBody(item.body)}</div>` : ''}
               <div class="la-meta">${esc(timeAgo(item.created_at))}</div>
@@ -596,6 +940,7 @@
             </div>
             ${!item.read ? '<span class="la-dot"></span>' : ''}
           </div>
+          ${quickHtml}
         </div>`;
     }
 
@@ -607,9 +952,22 @@
 
       const dark = this._theme === 'dark';
       const isPage = this._mode === 'page';
-      const filtered = this._tab === 'unread' ? this._items.filter((i) => !i.read) : this._items;
+      const tabs = this._tabsConfig;
+      const activeTabObj = tabs.find((t) => t.id === this._tab) || tabs[0];
+      if (activeTabObj && activeTabObj.id !== this._tab) this._tab = activeTabObj.id;
+      const filtered = this._filterForTab(activeTabObj);
       const isUnconfigured = !this._clientId && !this._preview;
       if (isUnconfigured) this._warnUnconfigured();
+      const emptyCfg = this._emptyStatesConfig[this._tab] || {};
+      const defaultEmptyMap = {
+        all: { icon: '🔔', title: 'All caught up', subtitle: 'No notifications yet.' },
+        unread: { icon: '✓', title: 'Zero unread', subtitle: 'You have read every notification.' },
+        archived: { icon: '📥', title: 'Archive is empty', subtitle: 'Archived notifications will appear here.' },
+      };
+      const defEmpty = defaultEmptyMap[this._tab] || { icon: '✨', title: `No ${activeTabObj.label.toLowerCase()} yet`, subtitle: 'New updates in this category will appear here.' };
+      const emptyIcon = emptyCfg.icon || defEmpty.icon;
+      const emptyTitle = emptyCfg.title || defEmpty.title;
+      const emptySub = emptyCfg.subtitle || defEmpty.subtitle;
       const loadMoreHtml = (!isUnconfigured && filtered.length && (this._hasMore || this._loadingMore))
         ? `<div class="la-load-more-wrap">
              <button type="button" class="la-load-more" ${this._loadingMore ? 'disabled' : ''}>${this._loadingMore ? 'Loading older notifications…' : 'Load more'}</button>
@@ -625,8 +983,12 @@
                </div>`
             : `<div class="la-empty">Notifications unavailable.</div>`)
         : filtered.length
-          ? filtered.map((it) => this._renderCard(it)).join('') + loadMoreHtml
-          : `<div class="la-empty">No ${this._tab === 'unread' ? 'unread ' : ''}notifications yet.</div>`;
+          ? filtered.map((it, idx) => this._renderCard(it, idx)).join('') + loadMoreHtml
+          : `<div class="la-empty">
+               <div class="la-empty-icon">${esc(emptyIcon)}</div>
+               <div class="la-empty-title">${esc(emptyTitle)}</div>
+               <div class="la-empty-sub">${esc(emptySub)}</div>
+             </div>`;
 
       const bgVal = this._bgColor || (dark ? '#09090b' : '#ffffff');
       const fgVal = this._textColor || (dark ? '#fafafa' : '#09090b');
@@ -652,16 +1014,24 @@
         ? `<div class="la-toast">🔔 ${esc(this._toastText)}</div>`
         : '';
 
+      const tabsHtml = tabs.map((t) => {
+        const count = this._filterForTab(t).length;
+        return `<button type="button" class="la-tab ${this._tab === t.id ? 'active' : ''}" role="tab" aria-selected="${this._tab === t.id ? 'true' : 'false'}" data-tab="${esc(t.id)}">${esc(t.label)} (${count})</button>`;
+      }).join('');
+
       const panelHtml = `
-        <div class="la-panel ${isPage ? 'page' : 'popover'}">
+        <div class="la-panel ${isPage ? 'page' : 'popover'}" role="${isPage ? 'region' : 'dialog'}" aria-modal="${!isPage ? 'true' : 'false'}" aria-label="${esc(this._title)}">
+          <div class="la-sr-live" aria-live="polite" aria-atomic="true">${esc(this._liveAnnouncement)}</div>
           <div class="la-header">
             <div class="la-header-title">${esc(this._title)} ${this._unread > 0 ? `<span class="la-count">${this._unread}</span>` : ''}</div>
-            <button type="button" class="la-mark-all">Mark all read</button>
+            <div class="la-header-actions">
+              ${!activeTabObj.archived && filtered.length > 0 && (this._archiveUrl || this._items.some((i) => !i.archived))
+                ? `<button type="button" class="la-archive-all" title="Archive all">Archive all</button>`
+                : ''}
+              <button type="button" class="la-mark-all" title="Mark all read (Shift+A)">Mark all read</button>
+            </div>
           </div>
-          <div class="la-tabs">
-            <button type="button" class="la-tab ${this._tab === 'all' ? 'active' : ''}" data-tab="all">All (${this._items.length})</button>
-            <button type="button" class="la-tab ${this._tab === 'unread' ? 'active' : ''}" data-tab="unread">Unread (${this._unread})</button>
-          </div>
+          <div class="la-tabs" role="tablist">${tabsHtml}</div>
           <div class="la-list">${listHtml}</div>
           ${viewAllHtml}
           ${footerHtml}
@@ -745,12 +1115,14 @@
             background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 700;
             padding: 2px 8px; border-radius: 999px; flex-shrink: 0;
           }
-          .la-mark-all {
+          .la-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+          .la-mark-all, .la-archive-all {
             background: var(--surface); border: 1px solid var(--border); color: var(--fg);
             border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 600;
             cursor: pointer; white-space: nowrap; transition: background 0.15s;
           }
-          .la-mark-all:hover { background: var(--surface-hover); }
+          .la-mark-all:hover, .la-archive-all:hover { background: var(--surface-hover); }
+          .la-sr-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }
           .la-tabs {
             display: flex; align-items: center; gap: 6px; padding: 10px 16px;
             border-bottom: 1px solid var(--border); flex-shrink: 0;
@@ -774,12 +1146,46 @@
             -webkit-overflow-scrolling: touch;
           }
           .la-card {
-            padding: 13px 16px; border-bottom: 1px solid var(--border);
+            position: relative; padding: 13px 16px; border-bottom: 1px solid var(--border);
             cursor: pointer; transition: background 0.14s ease;
           }
           .la-card:last-child { border-bottom: 0; }
           .la-card:hover { background: var(--surface-hover); }
           .la-card.unread { background: ${dark ? 'rgba(255,255,255,0.045)' : 'rgba(9,9,11,0.024)'}; }
+          .la-card.pinned { border-left: 3px solid var(--accent); padding-left: 13px; }
+          .la-card.kb-focus { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface-hover); }
+          .la-pin { font-size: 9.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--fg); }
+          .la-quick {
+            position: absolute; top: 8px; right: 10px; display: flex; align-items: center; gap: 3px;
+            opacity: 0; pointer-events: none; transition: opacity 0.14s ease;
+            background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 2px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+          }
+          .la-card:hover .la-quick, .la-card.kb-focus .la-quick, .la-card:focus-within .la-quick { opacity: 1; pointer-events: auto; }
+          .la-qbtn {
+            border: 0; background: transparent; color: var(--fg); width: 22px; height: 22px;
+            border-radius: 6px; font-size: 11px; line-height: 1; cursor: pointer;
+            display: inline-flex; align-items: center; justify-content: center;
+          }
+          .la-qbtn:hover { background: var(--surface-hover); }
+          .la-qbtn.danger:hover { background: rgba(220,38,38,0.12); color: #dc2626; }
+          .la-snooze-wrap { position: relative; }
+          .la-snooze-menu {
+            position: absolute; right: 0; top: 26px; min-width: 108px; z-index: 20;
+            background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 4px;
+            box-shadow: 0 10px 26px rgba(0,0,0,0.18); display: flex; flex-direction: column; gap: 2px;
+          }
+          .la-snooze-opt {
+            border: 0; background: transparent; color: var(--fg); text-align: left;
+            padding: 6px 8px; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+          }
+          .la-snooze-opt:hover { background: var(--surface-hover); }
+          .la-empty-icon { font-size: 26px; margin-bottom: 6px; }
+          .la-empty-title { font-size: 13px; font-weight: 700; color: var(--fg); }
+          .la-empty-sub { font-size: 11.5px; color: var(--muted); opacity: var(--muted-op); margin-top: 2px; }
+          @media (hover: none) {
+            .la-quick { opacity: 0.92; pointer-events: auto; position: static; margin-top: 8px; width: fit-content; }
+          }
           .la-row { display: flex; gap: 12px; align-items: flex-start; }
           .la-avatar, .la-avatar-fallback, .la-icon {
             width: 38px; height: 38px; border-radius: 999px; flex-shrink: 0; object-fit: cover;
@@ -920,12 +1326,47 @@
       const markAll = this.shadowRoot.querySelector('.la-mark-all');
       if (markAll) markAll.addEventListener('click', () => this.markRead('all'));
 
+      const archAll = this.shadowRoot.querySelector('.la-archive-all');
+      if (archAll) archAll.addEventListener('click', () => this.archiveItem('all'));
+
       this.shadowRoot.querySelectorAll('.la-tab').forEach((btn) => {
-        btn.addEventListener('click', () => { this._tab = btn.dataset.tab; this.render(); });
+        btn.addEventListener('click', () => {
+          this._tab = btn.dataset.tab;
+          this._kbIndex = -1;
+          this._snoozeMenuId = null;
+          this.render();
+          if (this._clientId && this._feedUrl) this.sync();
+        });
+      });
+
+      this.shadowRoot.querySelectorAll('.la-qbtn').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const act = btn.dataset.qact;
+          const id = btn.dataset.id;
+          if (act === 'read') this.markRead(id);
+          else if (act === 'unread') this.markUnread(id);
+          else if (act === 'archive') this.archiveItem(id);
+          else if (act === 'delete') this.deleteItem(id);
+          else if (act === 'snooze-toggle') {
+            this._snoozeMenuId = String(this._snoozeMenuId) === String(id) ? null : id;
+            this.render();
+          }
+        });
+      });
+
+      this.shadowRoot.querySelectorAll('.la-snooze-opt').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const id = btn.dataset.snoozeId;
+          const hours = Number(btn.dataset.hours || 1);
+          this.snoozeItem(id, hours);
+        });
       });
 
       this.shadowRoot.querySelectorAll('.la-card').forEach((card) => {
         card.addEventListener('click', (e) => {
+          if (e.target.closest('.la-quick') || e.target.closest('.la-snooze-menu')) return;
           const id = card.dataset.id;
           const actBtn = e.target.closest('.la-act');
           const url = actBtn ? actBtn.dataset.url : card.dataset.url;
