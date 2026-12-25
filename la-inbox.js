@@ -1,7 +1,8 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.7.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.8.0
  * Zero dependencies • Shadow DOM • LayoutAura Managed 7-Day Storage + SSE Relay
  * Auto-uses LayoutAura DB (/api/inbox/feed & /api/inbox/state) out of the box!
+ * Supports full custom sandboxed HTML card layouts (type: "html") with DOM allowlist sanitizer.
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
  * Phase 1 UX: cursor pagination & infinite scroll, archive/snooze/delete/mark-unread,
@@ -45,6 +46,69 @@
                 child.setAttribute('target', '_blank');
               }
             } else if (name !== 'rel' && name !== 'target') {
+              child.removeAttribute(attr.name);
+            }
+          }
+          walk(child);
+        } else if (child.nodeType === Node.COMMENT_NODE) {
+          node.removeChild(child);
+        }
+      }
+    }
+    walk(tpl.content);
+    return tpl.innerHTML;
+  }
+
+  // Rich card allowlist sanitizer for full custom notification card layouts (safe inline styles, zero scripts/XSS)
+  function sanitizeCardHtml(html) {
+    const allowedTags = new Set([
+      'DIV', 'SPAN', 'P', 'H3', 'H4', 'H5', 'SMALL', 'HR',
+      'B', 'STRONG', 'I', 'EM', 'U', 'S', 'BR', 'CODE', 'PRE',
+      'UL', 'OL', 'LI', 'IMG', 'A', 'BUTTON', 'SVG', 'PATH', 'CIRCLE', 'RECT', 'LINE', 'POLYLINE', 'POLYGON', 'G',
+    ]);
+    const safeUrl = (v) => /^https?:\/\//i.test(v) || v.startsWith('/') || v.startsWith('#') || v.startsWith('data:image/');
+    const safeStyle = (css) => {
+      return String(css || '')
+        .split(';')
+        .map((part) => part.trim())
+        .filter((part) => {
+          if (!part || !part.includes(':')) return false;
+          const prop = part.split(':')[0].trim().toLowerCase();
+          const val = part.slice(part.indexOf(':') + 1).trim().toLowerCase();
+          if (['position', 'z-index', 'top', 'left', 'right', 'bottom', 'behavior', 'content'].includes(prop)) return false;
+          if (/expression|javascript:|url\s*\(|@import/.test(val)) return false;
+          return true;
+        })
+        .join('; ');
+    };
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(html == null ? '' : html);
+
+    function walk(node) {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const tag = child.tagName.toUpperCase();
+          if (!allowedTags.has(tag)) {
+            node.removeChild(child);
+            continue;
+          }
+          for (const attr of Array.from(child.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith('on')) {
+              child.removeAttribute(attr.name);
+            } else if (name === 'style') {
+              const cleaned = safeStyle(attr.value);
+              if (cleaned) child.setAttribute('style', cleaned);
+              else child.removeAttribute('style');
+            } else if (tag === 'A' && name === 'href') {
+              const v = (attr.value || '').trim();
+              if (!/^https?:\/\//i.test(v) && !v.startsWith('/') && !v.startsWith('#')) child.removeAttribute('href');
+              else { child.setAttribute('rel', 'noopener noreferrer'); child.setAttribute('target', '_blank'); }
+            } else if (tag === 'IMG' && name === 'src') {
+              if (!safeUrl((attr.value || '').trim())) child.removeAttribute('src');
+            } else if (tag === 'BUTTON' && name === 'type') {
+              child.setAttribute('type', 'button');
+            } else if (!['class', 'alt', 'width', 'height', 'viewbox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'd', 'cx', 'cy', 'r', 'x', 'y', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2', 'points', 'rel', 'target', 'data-url'].includes(name)) {
               child.removeAttribute(attr.name);
             }
           }
@@ -873,6 +937,21 @@
         : '';
       const quickHtml = this._renderQuickActions(item);
 
+      if (type === 'html' || type === 'custom') {
+        const rawCard = item.html || item.body || '';
+        const cardInner = this._allowHtml ? sanitizeCardHtml(rawCard) : esc(rawCard);
+        return `
+          <div class="${cls} la-custom-card" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
+            <div class="la-custom-box">${cardInner}</div>
+            <div class="la-custom-foot">
+              ${pinHtml}
+              <span class="la-meta">${esc(timeAgo(item.created_at))}</span>
+              ${!item.read ? '<span class="la-dot"></span>' : ''}
+            </div>
+            ${quickHtml}
+          </div>`;
+      }
+
       if (type === 'like' || type === 'comment' || type === 'follow') {
         return `
           <div class="${cls}" data-id="${esc(item.id)}" data-idx="${idx}" data-url="${esc(item.url || '')}">
@@ -1141,6 +1220,9 @@
           .la-card.pinned { border-left: 3px solid var(--accent); padding-left: 13px; }
           .la-card.kb-focus { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface-hover); }
           .la-pin { font-size: 9.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--fg); }
+          .la-custom-box { max-width: 100%; max-height: 280px; overflow: hidden; overflow-wrap: anywhere; word-break: break-word; border-radius: 12px; }
+          .la-custom-box img { max-width: 100%; height: auto; border-radius: 10px; }
+          .la-custom-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
           .la-quick {
             position: absolute; top: 8px; right: 10px; display: flex; align-items: center; gap: 3px;
             opacity: 0; pointer-events: none; transition: opacity 0.14s ease;
