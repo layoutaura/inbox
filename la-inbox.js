@@ -1,6 +1,7 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.6.0
- * Zero dependencies • Shadow DOM • SSE-only signal relay (Customer DB is source of truth)
+ * LayoutAura Inbox Web Component (<la-inbox>) v1.7.0
+ * Zero dependencies • Shadow DOM • LayoutAura Managed 7-Day Storage + SSE Relay
+ * Auto-uses LayoutAura DB (/api/inbox/feed & /api/inbox/state) out of the box!
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
  * Phase 1 UX: cursor pagination & infinite scroll, archive/snooze/delete/mark-unread,
@@ -540,23 +541,35 @@
       return merged;
     }
 
+    _effectiveFeedUrl() {
+      if (this._feedUrl) return { url: this._feedUrl, managed: false };
+      if (this._clientId && !this._preview) return { url: `${this._apiBase}/inbox/feed`, managed: true };
+      return { url: '', managed: false };
+    }
+
     async sync(notificationId) {
       // Strict client-id gate: do not fetch without client-id
-      if (!this._clientId || !this._feedUrl) return;
+      const { url: feedUrl, managed } = this._effectiveFeedUrl();
+      if (!this._clientId || !feedUrl) return;
       try {
         const lastSync = localStorage.getItem(this._storageKey) || '';
-        const sep = this._feedUrl.includes('?') ? '&' : '?';
+        const sep = feedUrl.includes('?') ? '&' : '?';
         const params = new URLSearchParams();
+        if (managed) {
+          params.set('client_id', this._clientId);
+          params.set('mode', this._userId ? 'registered' : 'anonymous');
+          if (this._userHash) params.set('user_hash', this._userHash);
+        }
         if (this._userId) params.set('user_id', this._userId);
         if (this._platform) params.set('platform', this._platform);
         const activeTab = this._tabsConfig.find((t) => t.id === this._tab);
         if (activeTab && activeTab.id) params.set('tab', activeTab.id);
         if (activeTab && activeTab.category) params.set('category', activeTab.category);
         if (notificationId) params.set('notification_id', notificationId);
-        if (lastSync) params.set('since', lastSync);
-        const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`, {
+        if (!managed && lastSync) params.set('since', lastSync);
+        const res = await fetch(`${feedUrl}${sep}${params.toString()}`, {
           headers: { ...this._feedHeaders },
-          credentials: this._credentials,
+          credentials: managed ? 'omit' : this._credentials,
         });
         if (!res.ok) return;
         const data = await res.json();
@@ -597,18 +610,27 @@
     }
 
     async loadMore() {
-      if (!this._clientId || !this._feedUrl || !this._hasMore || this._loadingMore || !this._nextCursor) return;
+      const { url: feedUrl, managed } = this._effectiveFeedUrl();
+      if (!this._clientId || !feedUrl || !this._hasMore || this._loadingMore || !this._nextCursor) return;
       this._loadingMore = true;
       this.render();
       try {
-        const sep = this._feedUrl.includes('?') ? '&' : '?';
+        const sep = feedUrl.includes('?') ? '&' : '?';
         const params = new URLSearchParams();
+        if (managed) {
+          params.set('client_id', this._clientId);
+          params.set('mode', this._userId ? 'registered' : 'anonymous');
+          if (this._userHash) params.set('user_hash', this._userHash);
+        }
         if (this._userId) params.set('user_id', this._userId);
         if (this._platform) params.set('platform', this._platform);
+        const activeTab = this._tabsConfig.find((t) => t.id === this._tab);
+        if (activeTab && activeTab.id) params.set('tab', activeTab.id);
+        if (activeTab && activeTab.category) params.set('category', activeTab.category);
         params.set('cursor', this._nextCursor);
-        const res = await fetch(`${this._feedUrl}${sep}${params.toString()}`, {
+        const res = await fetch(`${feedUrl}${sep}${params.toString()}`, {
           headers: { ...this._feedHeaders },
-          credentials: this._credentials,
+          credentials: managed ? 'omit' : this._credentials,
         });
         if (!res.ok) return;
         const data = await res.json();
@@ -675,36 +697,44 @@
       this._es = es;
     }
 
+    async _persistState(action, id, extra = {}, customUrl = '') {
+      const targetUrl = customUrl || ((!this._feedUrl && this._clientId && !this._preview) ? `${this._apiBase}/inbox/state` : '');
+      if (!targetUrl) return true;
+      const isManaged = !customUrl;
+      const payload = isManaged
+        ? {
+            client_id: this._clientId,
+            user_id: this._userId,
+            ...(this._userHash ? { user_hash: this._userHash } : {}),
+            action,
+            id,
+            ...extra,
+          }
+        : { id, user_id: this._userId, ...extra };
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+        credentials: isManaged ? 'omit' : this._credentials,
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`${action} failed`);
+      return true;
+    }
+
     async markRead(id) {
-      // Snapshot for optimistic rollback
       const prevItems = this._items;
       const prevUnread = this._unread;
-
       this._items = this._items.map((it) =>
         id === 'all' || String(it.id) === String(id) ? { ...it, read: true } : it
       );
-      this._unread = this._items.filter((i) => !i.read).length;
-      this._unseen = this._open ? 0 : this._unread;
+      this._recalcCounts();
       this.render();
       this.dispatchEvent(new CustomEvent('la:read', { detail: { id }, bubbles: true, composed: true }));
-
-      if (!this._markReadUrl) {
-        if (this._bc) this._bc.postMessage({ type: 'read', id });
-        return;
-      }
-
       try {
-        const res = await fetch(this._markReadUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
-          credentials: this._credentials,
-          body: JSON.stringify({ id, user_id: this._userId }),
-        });
-        if (!res.ok) throw new Error('mark-read failed');
+        await this._persistState('read', id, {}, this._markReadUrl);
         if (this._bc) this._bc.postMessage({ type: 'read', id });
         this._announce(id === 'all' ? 'All notifications marked as read' : 'Marked as read');
       } catch (_) {
-        // Rollback UI cleanly on failure
         this._items = prevItems;
         this._unread = prevUnread;
         this._unseen = this._open ? 0 : this._unread;
@@ -719,19 +749,8 @@
       this._recalcCounts();
       this.render();
       this.dispatchEvent(new CustomEvent('la:unread', { detail: { id }, bubbles: true, composed: true }));
-      if (!this._markUnreadUrl) {
-        if (this._bc) this._bc.postMessage({ type: 'unread', id });
-        this._announce('Marked as unread');
-        return;
-      }
       try {
-        const res = await fetch(this._markUnreadUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
-          credentials: this._credentials,
-          body: JSON.stringify({ id, user_id: this._userId }),
-        });
-        if (!res.ok) throw new Error('mark-unread failed');
+        await this._persistState('unread', id, {}, this._markUnreadUrl);
         if (this._bc) this._bc.postMessage({ type: 'unread', id });
         this._announce('Marked as unread');
       } catch (_) {
@@ -752,19 +771,8 @@
       this._recalcCounts();
       this.render();
       this.dispatchEvent(new CustomEvent('la:archive', { detail: { id }, bubbles: true, composed: true }));
-      if (!this._archiveUrl) {
-        if (this._bc) this._bc.postMessage({ type: 'archive', id });
-        this._announce(id === 'all' ? 'All notifications archived' : 'Notification archived');
-        return;
-      }
       try {
-        const res = await fetch(this._archiveUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
-          credentials: this._credentials,
-          body: JSON.stringify({ id, user_id: this._userId }),
-        });
-        if (!res.ok) throw new Error('archive failed');
+        await this._persistState('archive', id, {}, this._archiveUrl);
         if (this._bc) this._bc.postMessage({ type: 'archive', id });
         this._announce(id === 'all' ? 'All notifications archived' : 'Notification archived');
       } catch (_) {
@@ -783,19 +791,8 @@
       this._recalcCounts();
       this.render();
       this.dispatchEvent(new CustomEvent('la:delete', { detail: { id }, bubbles: true, composed: true }));
-      if (!this._deleteUrl) {
-        if (this._bc) this._bc.postMessage({ type: 'delete', id });
-        this._announce('Notification deleted');
-        return;
-      }
       try {
-        const res = await fetch(this._deleteUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
-          credentials: this._credentials,
-          body: JSON.stringify({ id, user_id: this._userId }),
-        });
-        if (!res.ok) throw new Error('delete failed');
+        await this._persistState('delete', id, {}, this._deleteUrl);
         if (this._bc) this._bc.postMessage({ type: 'delete', id });
         this._announce('Notification deleted');
       } catch (_) {
@@ -815,19 +812,8 @@
       this._recalcCounts();
       this.render();
       this.dispatchEvent(new CustomEvent('la:snooze', { detail: { id, until, hours }, bubbles: true, composed: true }));
-      if (!this._snoozeUrl) {
-        if (this._bc) this._bc.postMessage({ type: 'snooze', id, until });
-        this._announce(`Notification snoozed for ${hours}h`);
-        return;
-      }
       try {
-        const res = await fetch(this._snoozeUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
-          credentials: this._credentials,
-          body: JSON.stringify({ id, user_id: this._userId, until, hours }),
-        });
-        if (!res.ok) throw new Error('snooze failed');
+        await this._persistState('snooze', id, { until, hours }, this._snoozeUrl);
         if (this._bc) this._bc.postMessage({ type: 'snooze', id, until });
         this._announce(`Notification snoozed for ${hours}h`);
       } catch (_) {
@@ -1335,7 +1321,7 @@
           this._kbIndex = -1;
           this._snoozeMenuId = null;
           this.render();
-          if (this._clientId && this._feedUrl) this.sync();
+          if (this._clientId) this.sync();
         });
       });
 
