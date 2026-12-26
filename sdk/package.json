@@ -1,0 +1,21 @@
+{
+  "name": "@layoutaura/inbox-core",
+  "version": "2.2.0",
+  "description": "Zero-dependency headless JavaScript/TypeScript client for LayoutAura Inbox (Managed 7-Day Storage + Live SSE).",
+  "type": "module",
+  "main": "./la-inbox-core.js",
+  "module": "./la-inbox-core.js",
+  "exports": {
+    ".": "./la-inbox-core.js"
+  },
+  "files": [
+    "la-inbox-core.js"
+  ],
+  "keywords": ["layoutaura", "inbox", "notifications", "sse", "headless"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/layoutaura/inbox.git"
+  },
+  "homepage": "https://layoutaura.com/docs/inbox",
+  "license": "MIT"
+}

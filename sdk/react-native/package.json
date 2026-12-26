@@ -1,0 +1,21 @@
+{
+  "name": "@layoutaura/inbox-react-native",
+  "version": "2.2.0",
+  "description": "LayoutAura Inbox SDK for React Native & Expo (WebView + headless useLayoutAuraInbox hook).",
+  "main": "./LayoutAuraInbox.tsx",
+  "files": [
+    "LayoutAuraInbox.tsx"
+  ],
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "react-native": ">=0.70.0",
+    "react-native-webview": ">=11.0.0"
+  },
+  "keywords": ["layoutaura", "inbox", "react-native", "expo", "notifications"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/layoutaura/inbox.git"
+  },
+  "homepage": "https://layoutaura.com/docs/inbox",
+  "license": "MIT"
+}

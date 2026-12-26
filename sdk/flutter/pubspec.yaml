@@ -1,0 +1,15 @@
+name: layoutaura_inbox
+description: LayoutAura Inbox SDK for Flutter (Managed 7-Day Storage + Live SSE WebView & native HTTP client).
+version: 2.2.0
+homepage: https://layoutaura.com/docs/inbox
+repository: https://github.com/layoutaura/inbox
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=3.10.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.0
+  webview_flutter: ^4.7.0
