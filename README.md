@@ -1,30 +1,16 @@
-# @layoutaura/inbox (`<la-inbox>`)
+# LayoutAura Inbox (`<la-inbox>` & Multi-Platform SDKs)
 
-Zero-dependency Web Component for the [LayoutAura](https://layoutaura.com) real-time **Inbox UI** (SSE-only signal relay, zero message storage — your own database is the source of truth).
+Zero-dependency notification inbox powered by **LayoutAura Managed 7-Day Storage + Live SSE**.
 
-## Fast jsDelivr CDN
-```html
-<script src="https://cdn.jsdelivr.net/gh/layoutaura/inbox@v1.0.0/la-inbox.js" defer></script>
-```
+## Permanent jsDelivr CDN Imports (`@main`)
 
-## Quick Usage
-```html
-<la-inbox
-  mode="popover"
-  client-id="YOUR_CLIENT_ID"
-  user-id="user_123"
-  platform="web"
-  theme="light"
-  accent="linear-gradient(135deg,#6366f1,#ec4899)"
-  show-branding="true"
-  allow-html="false"
-  feed-url="https://yourapp.com/api/notifications"
-  mark-read-url="https://yourapp.com/api/notifications/read">
-</la-inbox>
-```
+| Platform | File / Import URL |
+| --- | --- |
+| **Web Component (`<la-inbox>`)** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/la-inbox.js` |
+| **Headless JS/TS Core (React, Next, Vue, Svelte)** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/sdk/la-inbox-core.js` |
+| **Android (Kotlin)** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/sdk/kotlin/LayoutAuraInbox.kt` |
+| **iOS (Swift / SwiftUI)** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/sdk/swift/LayoutAuraInbox.swift` |
+| **Flutter (Dart)** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/sdk/flutter/layoutaura_inbox.dart` |
+| **React Native / Expo** | `https://cdn.jsdelivr.net/gh/layoutaura/inbox@main/sdk/react-native/LayoutAuraInbox.tsx` |
 
-## Documentation
-Full docs, JSON formats, backend examples, and customization guide: https://layoutaura.com/docs/inbox
-
-## License
-MIT
+Docs: https://layoutaura.com/docs/inbox
