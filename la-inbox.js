@@ -1,9 +1,10 @@
 /**
- * LayoutAura Inbox Web Component (<la-inbox>) v1.9.0
+ * LayoutAura Inbox Web Component (<la-inbox>) v2.0.0
  * Zero dependencies • Shadow DOM • LayoutAura Managed 7-Day Storage + SSE Relay
- * Auto-uses LayoutAura DB (/api/inbox/feed & /api/inbox/state) out of the box!
- * Supports full custom sandboxed HTML card layouts (type: "html") with DOM allowlist sanitizer.
+ * Auto-uses LayoutAura DB (/api/inbox/feed, /state & /preferences) out of the box!
+ * Phase 1: Pagination, Archive/Snooze/Delete/Unread, Custom Tabs, Pinning, Empty States, Keyboard Nav & ARIA.
  * Phase 2: Async inline action buttons (el.onAction, la:action, action_url) & grouped digest cards (type: "group").
+ * Phase 3: Built-in Settings Gear (Preferences View) with per-category In-App/Email/SMS/Push toggles & mute.
  * Security: strict client-id gate, DOM-based <template> HTML sanitizer (zero regex),
  * feedHeaders + credentials on fetch(), HMAC user-hash & auth-token on SSE stream.
  * Phase 1 UX: cursor pagination & infinite scroll, archive/snooze/delete/mark-unread,
@@ -173,9 +174,10 @@
       return [
         'mode', 'client-id', 'user-id', 'user-hash', 'auth-token', 'platform', 'feed-url',
         'mark-read-url', 'mark-unread-url', 'archive-url', 'delete-url', 'snooze-url',
-        'tabs', 'empty-states', 'inbox-url', 'see-more-label', 'credentials', 'theme', 'accent',
-        'bg-color', 'text-color', 'muted-color', 'radius', 'show-branding', 'allow-html',
-        'bell-icon', 'title', 'api-base', 'preview', 'ignore-server-config',
+        'preferences-url', 'show-preferences', 'tabs', 'empty-states', 'inbox-url',
+        'see-more-label', 'credentials', 'theme', 'accent', 'bg-color', 'text-color',
+        'muted-color', 'radius', 'show-branding', 'allow-html', 'bell-icon', 'title',
+        'api-base', 'preview', 'ignore-server-config',
       ];
     }
 
@@ -196,6 +198,17 @@
       this._actionStates = {};
       this._expandedGroups = new Set();
       this._onAction = null;
+      this._showPrefs = false;
+      this._prefs = {
+        muted_all: false,
+        categories: {
+          general: { label: 'General', in_app: true, email: true, sms: false, push: true },
+          billing: { label: 'Billing & Payments', in_app: true, email: true, sms: true, push: true },
+          mentions: { label: 'Mentions & Comments', in_app: true, email: false, sms: false, push: true },
+          orders: { label: 'Orders & Updates', in_app: true, email: true, sms: false, push: true },
+        },
+      };
+      this._prefsLoaded = false;
       this._liveAnnouncement = '';
       this._es = null;
       this._lastSignalId = 0;
@@ -273,6 +286,11 @@
     get _archiveUrl() { return this.getAttribute('archive-url') || ''; }
     get _deleteUrl() { return this.getAttribute('delete-url') || ''; }
     get _snoozeUrl() { return this.getAttribute('snooze-url') || ''; }
+    get _preferencesUrl() { return this.getAttribute('preferences-url') || ''; }
+    get _showPreferences() {
+      const v = (this.getAttribute('show-preferences') ?? 'true').toString().trim().toLowerCase();
+      return !['false', '0', 'no', 'off'].includes(v);
+    }
     get _tabsConfig() {
       const raw = (this.getAttribute('tabs') || '').trim();
       if (raw) {
@@ -896,6 +914,90 @@
       }
     }
 
+    async loadPreferences() {
+      if (!this._clientId || this._preview) return;
+      const customUrl = this._preferencesUrl;
+      const base = customUrl || `${this._apiBase}/inbox/preferences`;
+      try {
+        const sep = base.includes('?') ? '&' : '?';
+        const params = new URLSearchParams();
+        if (!customUrl) params.set('client_id', this._clientId);
+        if (this._userId) params.set('user_id', this._userId);
+        if (this._userHash) params.set('user_hash', this._userHash);
+        const res = await fetch(`${base}${sep}${params.toString()}`, {
+          headers: { ...this._feedHeaders },
+          credentials: customUrl ? this._credentials : 'omit',
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const p = data && (data.preferences || data);
+        if (p && typeof p === 'object' && p.categories) {
+          this._prefs = p;
+          this._prefsLoaded = true;
+          this.render();
+        }
+      } catch (_) {}
+    }
+
+    async savePreferences(nextPrefs) {
+      const prev = JSON.parse(JSON.stringify(this._prefs));
+      this._prefs = nextPrefs;
+      this.render();
+      this.dispatchEvent(new CustomEvent('la:preferences', { detail: { preferences: nextPrefs }, bubbles: true, composed: true }));
+      if (!this._clientId || this._preview) return;
+      const customUrl = this._preferencesUrl;
+      const target = customUrl || `${this._apiBase}/inbox/preferences`;
+      try {
+        const payload = customUrl
+          ? { user_id: this._userId, preferences: nextPrefs }
+          : {
+              client_id: this._clientId,
+              user_id: this._userId,
+              ...(this._userHash ? { user_hash: this._userHash } : {}),
+              preferences: nextPrefs,
+            };
+        const res = await fetch(target, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this._feedHeaders },
+          credentials: customUrl ? this._credentials : 'omit',
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error('prefs save failed');
+        this._announce('Preferences saved');
+      } catch (_) {
+        this._prefs = prev;
+        this._announce('Failed to save preferences');
+        this.render();
+      }
+    }
+
+    _renderPrefsView() {
+      const p = this._prefs || { muted_all: false, categories: {} };
+      const cats = Object.entries(p.categories || {});
+      const rows = cats.map(([key, c]) => `
+        <div class="la-pref-card">
+          <div class="la-pref-title">${esc(c.label || key)}</div>
+          <div class="la-pref-chans">
+            ${[['in_app', 'In-App'], ['email', 'Email'], ['sms', 'SMS'], ['push', 'Push']].map(([ch, lbl]) => `
+              <button type="button" class="la-pref-pill ${c[ch] ? 'on' : ''}" data-pref-cat="${esc(key)}" data-pref-ch="${ch}" aria-pressed="${c[ch] ? 'true' : 'false'}">${lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+      `).join('');
+      return `
+        <div class="la-prefs">
+          <label class="la-pref-mute">
+            <div>
+              <div class="la-pref-title">Mute all notifications</div>
+              <div class="la-pref-sub">Pause alerts across all categories</div>
+            </div>
+            <input type="checkbox" class="la-mute-toggle" ${p.muted_all ? 'checked' : ''} />
+          </label>
+          ${rows}
+        </div>`;
+    }
+
     _fmtBody(val) {
       return this._allowHtml ? sanitizeHtml(val) : esc(val);
     }
@@ -1196,21 +1298,27 @@
         return `<button type="button" class="la-tab ${this._tab === t.id ? 'active' : ''}" role="tab" aria-selected="${this._tab === t.id ? 'true' : 'false'}" data-tab="${esc(t.id)}">${esc(t.label)} (${count})</button>`;
       }).join('');
 
+      const prefsViewHtml = this._showPrefs ? this._renderPrefsView() : '';
       const panelHtml = `
         <div class="la-panel ${isPage ? 'page' : 'popover'}" role="${isPage ? 'region' : 'dialog'}" aria-modal="${!isPage ? 'true' : 'false'}" aria-label="${esc(this._title)}">
           <div class="la-sr-live" aria-live="polite" aria-atomic="true">${esc(this._liveAnnouncement)}</div>
           <div class="la-header">
-            <div class="la-header-title">${esc(this._title)} ${this._unread > 0 ? `<span class="la-count">${this._unread}</span>` : ''}</div>
+            <div class="la-header-title">${this._showPrefs ? 'Preferences' : `${esc(this._title)} ${this._unread > 0 ? `<span class="la-count">${this._unread}</span>` : ''}`}</div>
             <div class="la-header-actions">
-              ${!activeTabObj.archived && filtered.length > 0 && (this._archiveUrl || this._items.some((i) => !i.archived))
-                ? `<button type="button" class="la-archive-all" title="Archive all">Archive all</button>`
-                : ''}
-              <button type="button" class="la-mark-all" title="Mark all read (Shift+A)">Mark all read</button>
+              ${this._showPrefs
+                ? `<button type="button" class="la-pref-back">← Back</button>`
+                : `${!activeTabObj.archived && filtered.length > 0 && (this._archiveUrl || this._items.some((i) => !i.archived))
+                    ? `<button type="button" class="la-archive-all" title="Archive all">Archive all</button>`
+                    : ''}
+                   <button type="button" class="la-mark-all" title="Mark all read (Shift+A)">Mark all read</button>
+                   ${this._showPreferences ? `<button type="button" class="la-gear-btn" title="Notification preferences" aria-label="Notification preferences">⚙️</button>` : ''}`}
             </div>
           </div>
-          <div class="la-tabs" role="tablist">${tabsHtml}</div>
-          <div class="la-list">${listHtml}</div>
-          ${viewAllHtml}
+          ${this._showPrefs
+            ? prefsViewHtml
+            : `<div class="la-tabs" role="tablist">${tabsHtml}</div>
+               <div class="la-list">${listHtml}</div>
+               ${viewAllHtml}`}
           ${footerHtml}
         </div>`;
 
@@ -1413,6 +1521,16 @@
           .la-group-toggle:hover { opacity: 1; text-decoration: underline; }
           .la-group-list { margin-top: 6px; padding: 6px 8px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border); font-size: 11px; color: var(--fg); display: flex; flex-direction: column; gap: 3px; }
           .la-group-row { line-height: 1.35; }
+          .la-gear-btn, .la-pref-back { background: var(--surface); border: 1px solid var(--border); color: var(--fg); border-radius: 999px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+          .la-gear-btn:hover, .la-pref-back:hover { background: var(--surface-hover); }
+          .la-prefs { padding: 12px 14px; overflow-y: auto; max-height: ${isPage ? 'none' : 'min(420px, 60vh)'}; display: flex; flex-direction: column; gap: 8px; }
+          .la-pref-mute { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; }
+          .la-pref-card { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg); }
+          .la-pref-title { font-size: 12px; font-weight: 700; color: var(--fg); }
+          .la-pref-sub { font-size: 10.5px; color: var(--muted); opacity: var(--muted-op); }
+          .la-pref-chans { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+          .la-pref-pill { border: 1px solid var(--border); background: transparent; color: var(--muted); opacity: var(--muted-op); border-radius: 999px; padding: 4px 10px; font-size: 10.5px; font-weight: 700; cursor: pointer; }
+          .la-pref-pill.on { background: var(--accent); color: #fff; border-color: transparent; opacity: 1; }
           .la-empty { padding: 40px 20px; text-align: center; font-size: 12.5px; color: var(--muted); opacity: var(--muted-op); }
           .la-load-more-wrap { padding: 10px 16px; text-align: center; border-top: 1px solid var(--border); }
           .la-load-more {
@@ -1524,6 +1642,41 @@
 
       const archAll = this.shadowRoot.querySelector('.la-archive-all');
       if (archAll) archAll.addEventListener('click', () => this.archiveItem('all'));
+
+      const gearBtn = this.shadowRoot.querySelector('.la-gear-btn');
+      if (gearBtn) gearBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._showPrefs = true;
+        this.render();
+        if (!this._prefsLoaded) this.loadPreferences();
+      });
+
+      const prefBack = this.shadowRoot.querySelector('.la-pref-back');
+      if (prefBack) prefBack.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._showPrefs = false;
+        this.render();
+      });
+
+      const muteToggle = this.shadowRoot.querySelector('.la-mute-toggle');
+      if (muteToggle) muteToggle.addEventListener('change', (e) => {
+        const next = JSON.parse(JSON.stringify(this._prefs));
+        next.muted_all = Boolean(e.target.checked);
+        this.savePreferences(next);
+      });
+
+      this.shadowRoot.querySelectorAll('.la-pref-pill').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const cat = btn.dataset.prefCat;
+          const ch = btn.dataset.prefCh;
+          const next = JSON.parse(JSON.stringify(this._prefs));
+          if (next.categories && next.categories[cat]) {
+            next.categories[cat][ch] = !next.categories[cat][ch];
+            this.savePreferences(next);
+          }
+        });
+      });
 
       this.shadowRoot.querySelectorAll('.la-tab').forEach((btn) => {
         btn.addEventListener('click', () => {
